@@ -1,16 +1,29 @@
 /**
  * ManageTab Content Script — Cầu nối giao tiếp hai chiều Web <-> Extension Background
- * Sử dụng `source` định danh rõ ràng để tránh xung đột với các script hoặc extension khác.
+ * Hỗ trợ cả Request/Response từ Web và Push Events (cập nhật trạng thái tab, tiến độ chụp ảnh) từ Background.
  */
 (() => {
   const WEB_SOURCE = 'managetab-web';
   const EXT_SOURCE = 'managetab-extension';
+  const CAPABILITIES = ['tabs', 'tabGroups', 'tabMonitor'];
 
-  const ALLOWED_TYPES = new Set([
+  const ALLOWED_REQUEST_TYPES = new Set([
     'MANAGETAB_PING',
     'MANAGETAB_OPEN_URLS',
     'MANAGETAB_UNGROUP',
     'MANAGETAB_CHECK_GROUP',
+    'MANAGETAB_SYNC_TABS',
+    'MANAGETAB_CAPTURE_TAB',
+    'MANAGETAB_CAPTURE_ALL',
+    'MANAGETAB_CANCEL_CAPTURE',
+    'MANAGETAB_FOCUS_TAB',
+    'MANAGETAB_RELOAD_TAB',
+    'MANAGETAB_CLOSE_TABS',
+  ]);
+
+  const ALLOWED_PUSH_TYPES = new Set([
+    'MANAGETAB_TAB_UPDATE',
+    'MANAGETAB_CAPTURE_PROGRESS',
   ]);
 
   function postToWeb(type, requestId, payload) {
@@ -25,15 +38,32 @@
     );
   }
 
-  // Thông báo sẵn sàng ngay khi content script được inject để tránh race condition với React mount
-  const version = chrome.runtime.getManifest?.().version || '1.0.0';
+  function getVersion() {
+    return chrome.runtime.getManifest?.().version || '1.1.0';
+  }
+
+  // Thông báo sẵn sàng ngay khi content script được inject
   postToWeb('MANAGETAB_PONG', null, {
-    version,
-    capabilities: ['tabs', 'tabGroups'],
+    version: getVersion(),
+    capabilities: CAPABILITIES,
   });
 
+  // Nhận các sự kiện đẩy thời gian thực từ background.js (trạng thái tab, ảnh vừa chụp)
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (
+      !message ||
+      typeof message.type !== 'string' ||
+      !ALLOWED_PUSH_TYPES.has(message.type)
+    ) {
+      return;
+    }
+    postToWeb(message.type, null, message.payload ?? {});
+    // Bắt buộc gọi sendResponse để Chrome MV3 không báo lỗi "message port closed before a response was received"
+    sendResponse({ ok: true });
+  });
+
+  // Nhận yêu cầu từ trang Web ManageTab
   window.addEventListener('message', (event) => {
-    // Chỉ chấp nhận message từ chính cửa sổ trang web hiện tại
     if (event.source !== window) return;
 
     const data = event.data;
@@ -42,25 +72,22 @@
     }
 
     const { type, requestId = null, payload = {} } = data;
-    if (typeof type !== 'string' || !ALLOWED_TYPES.has(type)) {
+    if (typeof type !== 'string' || !ALLOWED_REQUEST_TYPES.has(type)) {
       return;
     }
 
-    // Phản hồi nhanh cho PING mà vẫn kiểm tra runtime còn sống
     if (type === 'MANAGETAB_PING') {
       try {
-        const currentVersion = chrome.runtime.getManifest?.().version || '1.0.0';
         postToWeb('MANAGETAB_PONG', requestId, {
-          version: currentVersion,
-          capabilities: ['tabs', 'tabGroups'],
+          version: getVersion(),
+          capabilities: CAPABILITIES,
         });
       } catch {
-        // Bỏ qua nếu extension vừa được reload và context cũ bị vô hiệu hóa
+        // Bỏ qua nếu extension vừa reload
       }
       return;
     }
 
-    // Chuyển tiếp các lệnh tác động tab/group sang Service Worker (background.js)
     try {
       chrome.runtime.sendMessage({ type, payload }, (response) => {
         if (chrome.runtime.lastError) {

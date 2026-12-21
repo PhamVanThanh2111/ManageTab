@@ -12,16 +12,20 @@ import {
 import { detectDevice } from '../../utils/device';
 import {
   isValidTabGroupColor,
+  subscribeExtensionEvents,
   useExtensionBridge,
+  type MonitoredTabInfo,
   type TabGroupColor,
 } from '../../utils/extensionBridge';
 import { readStorage, writeStorage } from '../../utils/storage';
 import { DevicePopupHint } from './components/DevicePopupHint';
 import { OpenModePanel } from './components/OpenModePanel';
+import { TabCameraGrid } from './components/TabCameraGrid';
 import { TabGroupPanel } from './components/TabGroupPanel';
 import { UrlStatsBar } from './components/UrlStatsBar';
 import type {
   BulkUrlOpenerDraft,
+  CameraGridColumns,
   DelayOption,
   ExtensionNotice,
   OpenMode,
@@ -61,6 +65,8 @@ function getInitialDraft(isMobile: boolean): BulkUrlOpenerDraft {
     tabGroupColor: 'blue',
     openInBackground: true,
     activeGroupId: null,
+    cameraColumns: 3,
+    autoCaptureAfterOpen: false,
   };
 
   const saved = readStorage<Partial<BulkUrlOpenerDraft> | null>(
@@ -117,6 +123,18 @@ function getInitialDraft(isMobile: boolean): BulkUrlOpenerDraft {
       saved.activeGroupId >= 0
         ? saved.activeGroupId
         : null,
+    cameraColumns:
+      saved.cameraColumns === 2 ||
+      saved.cameraColumns === 3 ||
+      saved.cameraColumns === 4 ||
+      saved.cameraColumns === 5 ||
+      saved.cameraColumns === 6
+        ? saved.cameraColumns
+        : fallback.cameraColumns,
+    autoCaptureAfterOpen:
+      typeof saved.autoCaptureAfterOpen === 'boolean'
+        ? saved.autoCaptureAfterOpen
+        : fallback.autoCaptureAfterOpen,
   };
 }
 
@@ -180,6 +198,21 @@ export function BulkUrlOpener() {
     initialDraft.activeGroupId,
   );
 
+  // Trạng thái Camera Giám Sát (Tab Monitor)
+  const [cameraColumns, setCameraColumns] = useState<CameraGridColumns>(
+    initialDraft.cameraColumns,
+  );
+  const [autoCaptureAfterOpen, setAutoCaptureAfterOpen] = useState<boolean>(
+    initialDraft.autoCaptureAfterOpen,
+  );
+  const [monitoredTabs, setMonitoredTabs] = useState<MonitoredTabInfo[]>([]);
+  const [isCapturingAll, setIsCapturingAll] = useState(false);
+  const [captureProgress, setCaptureProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [capturingTabId, setCapturingTabId] = useState<number | null>(null);
+
   const [showInvalidModal, setShowInvalidModal] = useState(false);
   const [copiedState, setCopiedState] = useState(false);
   const [batchCancelled, setBatchCancelled] = useState(false);
@@ -204,6 +237,7 @@ export function BulkUrlOpener() {
   const timersRef = useRef<number[]>([]);
   const cancelAsyncRef = useRef<boolean>(false);
   const undoTimerRef = useRef<number | null>(null);
+  const autoCaptureTimerRef = useRef<number | null>(null);
   const verifiedInitialGroupRef = useRef<boolean>(false);
 
   const parsed = useMemo(
@@ -265,6 +299,8 @@ export function BulkUrlOpener() {
       tabGroupColor,
       openInBackground,
       activeGroupId,
+      cameraColumns,
+      autoCaptureAfterOpen,
     };
     writeStorage(DRAFT_STORAGE_KEY, draft);
   }, [
@@ -279,7 +315,48 @@ export function BulkUrlOpener() {
     tabGroupColor,
     openInBackground,
     activeGroupId,
+    cameraColumns,
+    autoCaptureAfterOpen,
   ]);
+
+  // Lắng nghe cập nhật trạng thái tab & ảnh chụp thời gian thực từ Extension
+  useEffect(() => {
+    if (!extension.status.connected) return;
+
+    return subscribeExtensionEvents({
+      onTabUpdate: (updated) => {
+        setMonitoredTabs((prev) => {
+          const idx = prev.findIndex((t) => t.tabId === updated.tabId);
+          if (idx === -1) return prev;
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            ...updated,
+            // Giữ lại ảnh chụp cũ cho đến khi người dùng chụp mới
+            screenshot: next[idx].screenshot,
+            capturedAt: next[idx].capturedAt,
+          };
+          return next;
+        });
+      },
+      onCaptureProgress: (event) => {
+        setCaptureProgress({ current: event.index, total: event.total });
+        setMonitoredTabs((prev) => {
+          const idx = prev.findIndex((t) => t.tabId === event.tabId);
+          if (idx === -1) return prev;
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            ...(event.tabInfo ?? {}),
+            screenshot: event.ok ? event.screenshot : next[idx].screenshot,
+            capturedAt: event.ok ? event.capturedAt : next[idx].capturedAt,
+            captureError: event.ok ? null : event.error,
+          };
+          return next;
+        });
+      },
+    });
+  }, [extension.status.connected]);
 
   const cancelScheduledOpens = useCallback(() => {
     cancelAsyncRef.current = true;
@@ -297,8 +374,118 @@ export function BulkUrlOpener() {
       if (undoTimerRef.current !== null) {
         window.clearTimeout(undoTimerRef.current);
       }
+      if (autoCaptureTimerRef.current !== null) {
+        window.clearTimeout(autoCaptureTimerRef.current);
+      }
     };
   }, [cancelScheduledOpens]);
+
+  const appendMonitoredTabs = useCallback((incoming?: MonitoredTabInfo[]) => {
+    if (!incoming || incoming.length === 0) return;
+    setMonitoredTabs((prev) => {
+      const byId = new Map(prev.map((tab) => [tab.tabId, tab]));
+      for (const tab of incoming) {
+        const existing = byId.get(tab.tabId);
+        byId.set(tab.tabId, existing ? { ...existing, ...tab } : tab);
+      }
+      return Array.from(byId.values());
+    });
+  }, []);
+
+  // Tự động đồng bộ nhẹ mỗi 2.5 giây khi vẫn còn tab ở trạng thái Đang tải (phòng hờ Service Worker ngủ)
+  const hasLoadingTabs = useMemo(
+    () => monitoredTabs.some((tab) => !tab.closed && tab.health === 'loading'),
+    [monitoredTabs],
+  );
+
+  useEffect(() => {
+    if (!extension.status.supportsMonitor || !hasLoadingTabs) return;
+
+    const intervalId = window.setInterval(() => {
+      const ids = monitoredTabs
+        .filter((t) => !t.closed && t.health === 'loading')
+        .map((t) => t.tabId);
+      if (ids.length === 0) return;
+
+      void extension.syncTabs(ids).then((res) => {
+        if (!res.ok || res.tabs.length === 0) return;
+        const syncedById = new Map(res.tabs.map((t) => [t.tabId, t]));
+        setMonitoredTabs((prev) =>
+          prev.map((tab) => {
+            const fresh = syncedById.get(tab.tabId);
+            if (!fresh) return tab;
+            return {
+              ...tab,
+              ...fresh,
+              url: fresh.url || tab.url,
+              finalUrl: fresh.finalUrl || tab.finalUrl,
+              title: fresh.title || tab.title,
+              screenshot: tab.screenshot,
+              capturedAt: tab.capturedAt,
+            };
+          }),
+        );
+      });
+    }, 2500);
+
+    return () => window.clearInterval(intervalId);
+  }, [extension, hasLoadingTabs, monitoredTabs]);
+
+  const runCaptureForTabIds = useCallback(
+    async (tabIds: number[]) => {
+      if (tabIds.length === 0 || !extension.status.supportsMonitor) return;
+      setIsCapturingAll(true);
+      setCaptureProgress({ current: 0, total: tabIds.length });
+      try {
+        const res = await extension.captureAllTabs(tabIds);
+        // Áp dụng lại toàn bộ kết quả trả về như lớp dự phòng đảm bảo không sót ảnh nào
+        if (res.results && res.results.length > 0) {
+          const byId = new Map(res.results.map((item) => [item.tabId, item]));
+          setMonitoredTabs((prev) =>
+            prev.map((tab) => {
+              const item = byId.get(tab.tabId);
+              if (!item) return tab;
+              return {
+                ...tab,
+                ...(item.tabInfo ?? {}),
+                screenshot: item.ok ? item.screenshot : tab.screenshot,
+                capturedAt: item.ok ? item.capturedAt : tab.capturedAt,
+                captureError: item.ok ? null : item.error,
+              };
+            }),
+          );
+        }
+        if (!res.ok && res.error) {
+          setExtensionNotice({ tone: 'error', message: res.error });
+        }
+      } finally {
+        setIsCapturingAll(false);
+        setCaptureProgress(null);
+      }
+    },
+    [extension],
+  );
+
+  const scheduleAutoCapture = useCallback(
+    (newTabIds: number[]) => {
+      if (
+        !autoCaptureAfterOpen ||
+        !extension.status.supportsMonitor ||
+        newTabIds.length === 0
+      ) {
+        return;
+      }
+      if (autoCaptureTimerRef.current !== null) {
+        window.clearTimeout(autoCaptureTimerRef.current);
+      }
+      // Chờ 2.2s để các trang kịp tải khung giao diện ban đầu rồi mới lướt chụp
+      autoCaptureTimerRef.current = window.setTimeout(() => {
+        autoCaptureTimerRef.current = null;
+        void runCaptureForTabIds(newTabIds);
+      }, 2200);
+    },
+    [autoCaptureAfterOpen, extension.status.supportsMonitor, runCaptureForTabIds],
+  );
 
   const markManyOpened = useCallback((ids: string[]) => {
     if (ids.length === 0) return;
@@ -351,6 +538,11 @@ export function BulkUrlOpener() {
 
         const matchedIds = matchOpenedUrlsToIds(targets, result.openedUrls);
         markManyOpened(matchedIds);
+        appendMonitoredTabs(result.openedTabs);
+
+        if (result.openedTabs && result.openedTabs.length > 0) {
+          scheduleAutoCapture(result.openedTabs.map((t) => t.tabId));
+        }
 
         if (tabGroupEnabled && typeof result.groupId === 'number') {
           setActiveGroupId(result.groupId);
@@ -392,9 +584,11 @@ export function BulkUrlOpener() {
     },
     [
       activeGroupId,
+      appendMonitoredTabs,
       extension,
       markManyOpened,
       openInBackground,
+      scheduleAutoCapture,
       tabGroupColor,
       tabGroupEnabled,
       tabGroupTitle,
@@ -427,6 +621,7 @@ export function BulkUrlOpener() {
         let runningGroupId = tabGroupEnabled ? activeGroupId : null;
         let openedCount = 0;
         let recreated = false;
+        const createdTabIdsInRun: number[] = [];
 
         try {
           for (let i = 0; i < targets.length; i += 1) {
@@ -447,6 +642,12 @@ export function BulkUrlOpener() {
             if (res.openedUrls.length > 0) {
               openedCount += 1;
               markManyOpened([item.id]);
+            }
+            if (res.openedTabs && res.openedTabs.length > 0) {
+              appendMonitoredTabs(res.openedTabs);
+              for (const t of res.openedTabs) {
+                createdTabIdsInRun.push(t.tabId);
+              }
             }
 
             if (tabGroupEnabled && typeof res.groupId === 'number') {
@@ -469,6 +670,9 @@ export function BulkUrlOpener() {
           }
 
           if (openedCount > 0 && !cancelAsyncRef.current) {
+            if (createdTabIdsInRun.length > 0) {
+              scheduleAutoCapture(createdTabIdsInRun);
+            }
             if (tabGroupEnabled && runningGroupId !== null) {
               setExtensionNotice({
                 tone: recreated ? 'info' : 'success',
@@ -558,6 +762,7 @@ export function BulkUrlOpener() {
     [
       activeGroupId,
       activeOpenedSet,
+      appendMonitoredTabs,
       cancelScheduledOpens,
       delayMs,
       extension,
@@ -565,6 +770,7 @@ export function BulkUrlOpener() {
       openInBackground,
       openItemsWithExtension,
       parsed.validItems,
+      scheduleAutoCapture,
       tabGroupColor,
       tabGroupEnabled,
       tabGroupTitle,
@@ -715,6 +921,128 @@ export function BulkUrlOpener() {
     setBatchCancelled(false);
     setUndoSnapshot(null);
   }, []);
+
+  // --- CAMERA MONITOR HANDLERS ---
+
+  const handleCaptureAllTabs = useCallback(() => {
+    const openTabIds = monitoredTabs
+      .filter((t) => !t.closed && t.health !== 'closed')
+      .map((t) => t.tabId);
+    void runCaptureForTabIds(openTabIds);
+  }, [monitoredTabs, runCaptureForTabIds]);
+
+  const handleCancelCapture = useCallback(() => {
+    if (autoCaptureTimerRef.current !== null) {
+      window.clearTimeout(autoCaptureTimerRef.current);
+      autoCaptureTimerRef.current = null;
+    }
+    void extension.cancelCapture();
+    setIsCapturingAll(false);
+    setCaptureProgress(null);
+  }, [extension]);
+
+  const handleCaptureSingleTab = useCallback(
+    async (tabId: number) => {
+      if (!extension.status.supportsMonitor) return;
+      setCapturingTabId(tabId);
+      try {
+        const res = await extension.captureTab(tabId);
+        if (res.ok && res.screenshot) {
+          setMonitoredTabs((prev) =>
+            prev.map((tab) =>
+              tab.tabId === tabId
+                ? {
+                    ...tab,
+                    ...(res.tabInfo ?? {}),
+                    screenshot: res.screenshot,
+                    capturedAt: res.capturedAt ?? Date.now(),
+                    captureError: null,
+                  }
+                : tab,
+            ),
+          );
+        } else if (res.error) {
+          setExtensionNotice({ tone: 'warning', message: res.error });
+        }
+      } finally {
+        setCapturingTabId(null);
+      }
+    },
+    [extension],
+  );
+
+  const handleFocusMonitoredTab = useCallback(
+    (tabId: number) => {
+      void extension.focusTab(tabId);
+    },
+    [extension],
+  );
+
+  const handleReloadMonitoredTab = useCallback(
+    (tabId: number) => {
+      void extension.reloadTab(tabId);
+    },
+    [extension],
+  );
+
+  const handleCloseMonitoredTab = useCallback(
+    async (tabId: number) => {
+      await extension.closeTabs([tabId]);
+      setMonitoredTabs((prev) =>
+        prev.map((tab) =>
+          tab.tabId === tabId
+            ? { ...tab, closed: true, status: 'closed', health: 'closed' }
+            : tab,
+        ),
+      );
+    },
+    [extension],
+  );
+
+  const handleCloseErrorTabs = useCallback(async () => {
+    const errorIds = monitoredTabs
+      .filter((t) => !t.closed && t.health === 'error')
+      .map((t) => t.tabId);
+    if (errorIds.length === 0) return;
+
+    await extension.closeTabs(errorIds);
+    const closedSet = new Set(errorIds);
+    setMonitoredTabs((prev) =>
+      prev.map((tab) =>
+        closedSet.has(tab.tabId)
+          ? { ...tab, closed: true, status: 'closed', health: 'closed' }
+          : tab,
+      ),
+    );
+  }, [extension, monitoredTabs]);
+
+  const handleSyncMonitoredTabs = useCallback(async () => {
+    if (monitoredTabs.length === 0) return;
+    const res = await extension.syncTabs(monitoredTabs.map((t) => t.tabId));
+    if (!res.ok) return;
+
+    const syncedById = new Map(res.tabs.map((t) => [t.tabId, t]));
+    setMonitoredTabs((prev) =>
+      prev.map((tab) => {
+        const fresh = syncedById.get(tab.tabId);
+        if (!fresh) return tab;
+        return {
+          ...tab,
+          ...fresh,
+          url: fresh.url || tab.url,
+          finalUrl: fresh.finalUrl || tab.finalUrl,
+          title: fresh.title || tab.title,
+          screenshot: tab.screenshot,
+          capturedAt: tab.capturedAt,
+        };
+      }),
+    );
+  }, [extension, monitoredTabs]);
+
+  const handleClearMonitor = useCallback(() => {
+    handleCancelCapture();
+    setMonitoredTabs([]);
+  }, [handleCancelCapture]);
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -960,6 +1288,40 @@ export function BulkUrlOpener() {
         onMarkOpened={handleMarkOpened}
         onToggleOpened={handleToggleOpened}
         onResetOpened={handleResetOpened}
+      />
+
+      {/* 6. Camera Giám Sát Tab (CCTV Grid + Fullscreen Mode) */}
+      <TabCameraGrid
+        device={device}
+        extensionStatus={extension.status}
+        tabs={monitoredTabs}
+        columns={cameraColumns}
+        autoCaptureAfterOpen={autoCaptureAfterOpen}
+        isCapturingAll={isCapturingAll}
+        captureProgress={captureProgress}
+        capturingTabId={capturingTabId}
+        onChangeColumns={setCameraColumns}
+        onToggleAutoCapture={setAutoCaptureAfterOpen}
+        onCaptureAll={handleCaptureAllTabs}
+        onCancelCapture={handleCancelCapture}
+        onCaptureSingle={(tabId) => {
+          void handleCaptureSingleTab(tabId);
+        }}
+        onFocusTab={handleFocusMonitoredTab}
+        onReloadTab={handleReloadMonitoredTab}
+        onCloseTab={(tabId) => {
+          void handleCloseMonitoredTab(tabId);
+        }}
+        onCloseErrorTabs={() => {
+          void handleCloseErrorTabs();
+        }}
+        onClearMonitor={handleClearMonitor}
+        onSyncTabs={() => {
+          void handleSyncMonitoredTabs();
+        }}
+        onRecheckExtension={() => {
+          void extension.recheckConnection();
+        }}
       />
     </div>
   );

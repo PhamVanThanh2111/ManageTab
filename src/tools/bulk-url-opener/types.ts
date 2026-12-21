@@ -4,6 +4,8 @@ export type OpenMode = 'all' | 'batch' | 'checklist';
 
 export type DelayOption = 0 | 200 | 500 | 1000;
 
+export type CameraGridColumns = 2 | 3 | 4 | 5 | 6;
+
 export interface ParsedUrlItem {
   /** ID ổn định theo URL + thứ tự (hỗ trợ trường hợp không bật lọc trùng) */
   id: string;
@@ -42,6 +44,9 @@ export interface BulkUrlOpenerDraft {
   tabGroupColor: TabGroupColor;
   openInBackground: boolean;
   activeGroupId: number | null;
+  /** Cấu hình Camera Giám Sát */
+  cameraColumns: CameraGridColumns;
+  autoCaptureAfterOpen: boolean;
 }
 
 export interface ExtensionNotice {

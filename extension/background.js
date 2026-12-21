@@ -1,6 +1,8 @@
 /**
  * ManageTab Background Service Worker (Manifest V3)
- * Xử lý tạo tab, gom nhóm Tab Groups, nối tiếp Batch vào group cũ và rã nhóm (Ungroup).
+ * - Tạo tab, gom nhóm Tab Groups, nối tiếp Batch, rã nhóm (Ungroup)
+ * - Theo dõi sức khỏe tab thời gian thực (HTTP status, lỗi mạng, loading/complete/closed)
+ * - Chụp ảnh màn hình tab thật (captureVisibleTab) phục vụ giao diện Camera Giám Sát
  */
 
 const VALID_COLORS = new Set([
@@ -15,8 +17,22 @@ const VALID_COLORS = new Set([
   'orange',
 ]);
 
-// Lưu dự phòng groupId gần nhất trong vòng đời Service Worker
+// Chrome giới hạn MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND = 2 (~500ms/lần)
+const CAPTURE_MIN_INTERVAL_MS = 560;
+const CAPTURE_PAINT_WAIT_MS = 280;
+
 let lastKnownGroupId = null;
+let lastCaptureTimestamp = 0;
+let captureAborted = false;
+
+// Danh sách tab đang được ManageTab giám sát: Map<tabId, MonitoredTabRecord>
+const monitoredTabs = new Map();
+// Tập các tabId đang mở giao diện ManageTab để đẩy cập nhật thời gian thực
+const subscriberTabIds = new Set();
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function isSafeHttpUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return false;
@@ -38,10 +54,173 @@ function sanitizeTitle(title) {
   return trimmed.slice(0, 64) || 'ManageTab Batch';
 }
 
-/**
- * Kiểm tra một groupId còn tồn tại trên trình duyệt hay không.
- * Trả về đối tượng TabGroup nếu còn, hoặc `null` nếu đã bị đóng / không hợp lệ.
- */
+function isBrowserErrorUrl(url) {
+  if (typeof url !== 'string') return false;
+  return (
+    url.startsWith('chrome-error://') ||
+    url.startsWith('edge-error://') ||
+    url.startsWith('about:neterror')
+  );
+}
+
+function computeHealth(record) {
+  if (record.closed) return 'closed';
+  if (record.errorText) return 'error';
+  if (typeof record.httpStatus === 'number' && record.httpStatus >= 400) {
+    return 'error';
+  }
+  if (isBrowserErrorUrl(record.finalUrl)) return 'error';
+  if (record.status === 'complete') return 'ok';
+  return 'loading';
+}
+
+function serializeRecord(record) {
+  return {
+    tabId: record.tabId,
+    windowId: record.windowId,
+    url: record.url,
+    finalUrl: record.finalUrl || record.url,
+    title: record.title || record.url,
+    favIconUrl: record.favIconUrl || '',
+    status: record.closed ? 'closed' : record.status || 'loading',
+    health: computeHealth(record),
+    httpStatus: record.httpStatus ?? null,
+    errorText: record.errorText ?? null,
+    closed: Boolean(record.closed),
+    updatedAt: record.updatedAt || Date.now(),
+  };
+}
+
+function registerSubscriber(sender) {
+  if (sender?.tab && typeof sender.tab.id === 'number') {
+    subscriberTabIds.add(sender.tab.id);
+  }
+}
+
+function broadcastToSubscribers(type, payload) {
+  for (const subTabId of Array.from(subscriberTabIds)) {
+    try {
+      chrome.tabs.sendMessage(subTabId, { type, payload }, () => {
+        if (chrome.runtime.lastError) {
+          // Tab ManageTab có thể đã đóng hoặc điều hướng sang trang khác
+          subscriberTabIds.delete(subTabId);
+        }
+      });
+    } catch {
+      subscriberTabIds.delete(subTabId);
+    }
+  }
+}
+
+function notifyTabRecord(record) {
+  record.updatedAt = Date.now();
+  broadcastToSubscribers('MANAGETAB_TAB_UPDATE', serializeRecord(record));
+}
+
+// --- REAL-TIME TAB HEALTH LISTENERS ---
+
+chrome.webRequest.onCompleted.addListener(
+  (details) => {
+    const record = monitoredTabs.get(details.tabId);
+    if (!record) return;
+
+    record.httpStatus = details.statusCode;
+    record.finalUrl = details.url || record.finalUrl;
+
+    if (details.statusCode >= 400) {
+      record.errorText = `HTTP ${details.statusCode}`;
+    } else if (record.errorText && record.errorText.startsWith('HTTP ')) {
+      record.errorText = null;
+    }
+
+    notifyTabRecord(record);
+  },
+  { urls: ['<all_urls>'], types: ['main_frame'] },
+);
+
+chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+  if (details.frameId !== 0) return;
+  const record = monitoredTabs.get(details.tabId);
+  if (!record) return;
+
+  // Bắt đầu tải trang mới (hoặc reload) => reset lỗi cũ
+  record.status = 'loading';
+  record.httpStatus = null;
+  record.errorText = null;
+  notifyTabRecord(record);
+});
+
+chrome.webNavigation.onErrorOccurred.addListener((details) => {
+  if (details.frameId !== 0) return;
+  const record = monitoredTabs.get(details.tabId);
+  if (!record) return;
+
+  // ERR_ABORTED hay xảy ra khi trang redirect hợp lệ, chỉ ghi nhận các lỗi mạng thật
+  if (details.error === 'net::ERR_ABORTED') return;
+
+  record.errorText = details.error || 'Lỗi kết nối mạng';
+  record.status = 'complete';
+  notifyTabRecord(record);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const record = monitoredTabs.get(tabId);
+  if (!record) return;
+
+  let changed = false;
+
+  if (typeof changeInfo.status === 'string') {
+    record.status = changeInfo.status;
+    changed = true;
+  }
+  if (typeof changeInfo.title === 'string') {
+    record.title = changeInfo.title;
+    changed = true;
+  } else if (tab?.title && tab.title !== record.title) {
+    record.title = tab.title;
+    changed = true;
+  }
+  if (typeof changeInfo.favIconUrl === 'string') {
+    record.favIconUrl = changeInfo.favIconUrl;
+    changed = true;
+  } else if (tab?.favIconUrl && !record.favIconUrl) {
+    record.favIconUrl = tab.favIconUrl;
+    changed = true;
+  }
+  if (typeof tab?.url === 'string' && tab.url) {
+    if (record.finalUrl !== tab.url) {
+      record.finalUrl = tab.url;
+      changed = true;
+    }
+    if (isBrowserErrorUrl(tab.url) && !record.errorText) {
+      record.errorText = 'Không thể tải trang';
+      changed = true;
+    }
+  }
+  if (typeof tab?.windowId === 'number') {
+    record.windowId = tab.windowId;
+  }
+
+  if (changed) {
+    notifyTabRecord(record);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (subscriberTabIds.has(tabId)) {
+    subscriberTabIds.delete(tabId);
+  }
+
+  const record = monitoredTabs.get(tabId);
+  if (!record) return;
+
+  record.closed = true;
+  record.status = 'closed';
+  notifyTabRecord(record);
+});
+
+// --- TAB GROUP & OPEN HANDLERS ---
+
 async function getExistingGroup(groupId) {
   if (typeof groupId !== 'number' || !Number.isInteger(groupId) || groupId < 0) {
     return null;
@@ -49,15 +228,13 @@ async function getExistingGroup(groupId) {
   try {
     return await chrome.tabGroups.get(groupId);
   } catch {
-    // Chrome ném lỗi "No group with id: ..." khi người dùng đã đóng nhóm
     return null;
   }
 }
 
-/**
- * Mở danh sách URL và tùy chọn gom vào Tab Group (tạo mới hoặc nối vào groupId cũ).
- */
 async function handleOpenUrls(payload, sender) {
+  registerSubscriber(sender);
+
   const rawUrls = Array.isArray(payload?.urls) ? payload.urls : [];
   const useTabGroup = Boolean(payload?.useTabGroup);
   const groupTitle = sanitizeTitle(payload?.groupTitle);
@@ -77,6 +254,7 @@ async function handleOpenUrls(payload, sender) {
     return {
       ok: false,
       openedUrls: [],
+      openedTabs: [],
       failedUrls,
       groupId: requestedGroupId,
       reusedGroup: false,
@@ -85,7 +263,6 @@ async function handleOpenUrls(payload, sender) {
     };
   }
 
-  // Kiểm tra nhóm cũ trước khi tạo tab để đảm bảo tab được tạo trong cùng windowId với nhóm
   let existingGroup = null;
   let groupRecreated = false;
 
@@ -101,13 +278,13 @@ async function handleOpenUrls(payload, sender) {
 
   const createdTabIds = [];
   const openedUrls = [];
+  const openedTabs = [];
 
   for (let i = 0; i < safeUrls.length; i += 1) {
     const url = safeUrls[i];
     try {
       const createProps = {
         url,
-        // Nếu người dùng tắt chế độ nền, chỉ focus vào tab đầu tiên để tránh giật màn hình liên tục
         active: !activeInBackground && i === 0,
       };
       if (typeof targetWindowId === 'number') {
@@ -118,6 +295,22 @@ async function handleOpenUrls(payload, sender) {
       if (tab && typeof tab.id === 'number') {
         createdTabIds.push(tab.id);
         openedUrls.push(url);
+
+        const record = {
+          tabId: tab.id,
+          windowId: tab.windowId ?? targetWindowId ?? -1,
+          url,
+          finalUrl: tab.url || url,
+          title: tab.title || url,
+          favIconUrl: tab.favIconUrl || '',
+          status: tab.status || 'loading',
+          httpStatus: null,
+          errorText: null,
+          closed: false,
+          updatedAt: Date.now(),
+        };
+        monitoredTabs.set(tab.id, record);
+        openedTabs.push(serializeRecord(record));
       } else {
         failedUrls.push(url);
       }
@@ -126,11 +319,11 @@ async function handleOpenUrls(payload, sender) {
     }
   }
 
-  // Nếu tắt chế độ gom nhóm => mở tab rời bình thường, không add vào group
   if (!useTabGroup || createdTabIds.length === 0) {
     return {
       ok: openedUrls.length > 0,
       openedUrls,
+      openedTabs,
       failedUrls,
       groupId: null,
       reusedGroup: false,
@@ -143,7 +336,6 @@ async function handleOpenUrls(payload, sender) {
     let reusedGroup = false;
 
     if (existingGroup) {
-      // Nối tiếp các tab mới vào đúng Tab Group đã có
       try {
         finalGroupId = await chrome.tabs.group({
           groupId: existingGroup.id,
@@ -151,7 +343,6 @@ async function handleOpenUrls(payload, sender) {
         });
         reusedGroup = true;
       } catch {
-        // Dự phòng trường hợp nhóm vừa bị người dùng đóng đúng lúc đang tạo tab
         groupRecreated = true;
         existingGroup = null;
       }
@@ -173,7 +364,7 @@ async function handleOpenUrls(payload, sender) {
           color: groupColor,
         });
       } catch {
-        // Tránh làm hỏng luồng nếu trình duyệt đang thu gọn/thay đổi nhóm
+        // Tránh lỗi khi nhóm đang thay đổi trạng thái
       }
       lastKnownGroupId = finalGroupId;
     }
@@ -181,6 +372,7 @@ async function handleOpenUrls(payload, sender) {
     return {
       ok: true,
       openedUrls,
+      openedTabs,
       failedUrls,
       groupId: finalGroupId,
       reusedGroup,
@@ -190,6 +382,7 @@ async function handleOpenUrls(payload, sender) {
     return {
       ok: openedUrls.length > 0,
       openedUrls,
+      openedTabs,
       failedUrls,
       groupId: null,
       reusedGroup: false,
@@ -202,31 +395,20 @@ async function handleOpenUrls(payload, sender) {
   }
 }
 
-/**
- * Rã nhóm (Ungroup) toàn bộ tab thuộc groupId hiện tại về thành các tab rời, giữ nguyên nội dung tab.
- */
-async function handleUngroup(payload) {
+async function handleUngroup(payload, sender) {
+  registerSubscriber(sender);
+
   const targetGroupId =
     typeof payload?.groupId === 'number' ? payload.groupId : lastKnownGroupId;
 
   if (typeof targetGroupId !== 'number') {
-    return {
-      ok: true,
-      ungroupedCount: 0,
-      alreadyClosed: true,
-    };
+    return { ok: true, ungroupedCount: 0, alreadyClosed: true };
   }
 
   const existingGroup = await getExistingGroup(targetGroupId);
   if (!existingGroup) {
-    if (lastKnownGroupId === targetGroupId) {
-      lastKnownGroupId = null;
-    }
-    return {
-      ok: true,
-      ungroupedCount: 0,
-      alreadyClosed: true,
-    };
+    if (lastKnownGroupId === targetGroupId) lastKnownGroupId = null;
+    return { ok: true, ungroupedCount: 0, alreadyClosed: true };
   }
 
   try {
@@ -239,9 +421,7 @@ async function handleUngroup(payload) {
       await chrome.tabs.ungroup(tabIds);
     }
 
-    if (lastKnownGroupId === targetGroupId) {
-      lastKnownGroupId = null;
-    }
+    if (lastKnownGroupId === targetGroupId) lastKnownGroupId = null;
 
     return {
       ok: true,
@@ -261,18 +441,12 @@ async function handleUngroup(payload) {
   }
 }
 
-/**
- * Kiểm tra trạng thái sống của một Tab Group (dùng khi web tải lại trang).
- */
-async function handleCheckGroup(payload) {
-  const groupId = payload?.groupId;
-  const existingGroup = await getExistingGroup(groupId);
+async function handleCheckGroup(payload, sender) {
+  registerSubscriber(sender);
+
+  const existingGroup = await getExistingGroup(payload?.groupId);
   if (!existingGroup) {
-    return {
-      ok: true,
-      exists: false,
-      tabCount: 0,
-    };
+    return { ok: true, exists: false, tabCount: 0 };
   }
 
   try {
@@ -295,6 +469,325 @@ async function handleCheckGroup(payload) {
   }
 }
 
+// --- CAMERA MONITOR & SNAPSHOT HANDLERS ---
+
+/**
+ * Đồng bộ trạng thái mới nhất của danh sách tabIds (hữu ích sau khi Service Worker thức dậy).
+ */
+async function handleSyncTabs(payload, sender) {
+  registerSubscriber(sender);
+  const tabIds = Array.isArray(payload?.tabIds)
+    ? payload.tabIds.filter((id) => typeof id === 'number')
+    : [];
+
+  const tabs = [];
+
+  for (const tabId of tabIds) {
+    const existing = monitoredTabs.get(tabId);
+    try {
+      const liveTab = await chrome.tabs.get(tabId);
+      const record = existing || {
+        tabId,
+        windowId: liveTab.windowId,
+        url: liveTab.url || '',
+        finalUrl: liveTab.url || '',
+        title: liveTab.title || liveTab.url || '',
+        favIconUrl: liveTab.favIconUrl || '',
+        status: liveTab.status || 'complete',
+        httpStatus: null,
+        errorText: null,
+        closed: false,
+        updatedAt: Date.now(),
+      };
+
+      record.windowId = liveTab.windowId;
+      record.finalUrl = liveTab.url || record.finalUrl;
+      record.title = liveTab.title || record.title;
+      record.favIconUrl = liveTab.favIconUrl || record.favIconUrl;
+      record.status = liveTab.status || record.status;
+      record.closed = false;
+      if (isBrowserErrorUrl(liveTab.url) && !record.errorText) {
+        record.errorText = 'Không thể tải trang';
+      }
+
+      monitoredTabs.set(tabId, record);
+      tabs.push(serializeRecord(record));
+    } catch {
+      if (existing) {
+        existing.closed = true;
+        existing.status = 'closed';
+        tabs.push(serializeRecord(existing));
+      } else {
+        tabs.push({
+          tabId,
+          windowId: -1,
+          url: '',
+          finalUrl: '',
+          title: '',
+          favIconUrl: '',
+          status: 'closed',
+          health: 'closed',
+          httpStatus: null,
+          errorText: null,
+          closed: true,
+          updatedAt: Date.now(),
+        });
+      }
+    }
+  }
+
+  return { ok: true, tabs };
+}
+
+/**
+ * Chụp ảnh một tab đang mở bằng `captureVisibleTab`, tự động tôn trọng quota 2 lần/giây của Chrome.
+ */
+async function captureSingleTabInternal(tabId) {
+  let targetTab;
+  try {
+    targetTab = await chrome.tabs.get(tabId);
+  } catch {
+    const rec = monitoredTabs.get(tabId);
+    if (rec) {
+      rec.closed = true;
+      rec.status = 'closed';
+      notifyTabRecord(rec);
+    }
+    return { ok: false, tabId, error: 'Tab đã bị đóng.' };
+  }
+
+  // Kích hoạt tab cần chụp để Chrome vẽ khung hình (compositor paint)
+  await chrome.tabs.update(tabId, { active: true });
+  await sleep(CAPTURE_PAINT_WAIT_MS);
+
+  // Đảm bảo giãn cách tối thiểu >= 560ms giữa 2 lần gọi captureVisibleTab (tránh lỗi quota Chrome)
+  const elapsed = Date.now() - lastCaptureTimestamp;
+  if (elapsed < CAPTURE_MIN_INTERVAL_MS) {
+    await sleep(CAPTURE_MIN_INTERVAL_MS - elapsed);
+  }
+
+  let screenshot = null;
+  let lastError = null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      screenshot = await chrome.tabs.captureVisibleTab(targetTab.windowId, {
+        format: 'jpeg',
+        quality: 55,
+      });
+      lastCaptureTimestamp = Date.now();
+      break;
+    } catch (error) {
+      lastError = error;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND') && attempt === 0) {
+        await sleep(620);
+        continue;
+      }
+      break;
+    }
+  }
+
+  // Cập nhật thông tin tab mới nhất sau khi chụp
+  let latestTab = targetTab;
+  try {
+    latestTab = await chrome.tabs.get(tabId);
+  } catch {
+    // Giữ targetTab nếu không đọc lại được
+  }
+
+  const record = monitoredTabs.get(tabId);
+  if (record && latestTab) {
+    record.finalUrl = latestTab.url || record.finalUrl;
+    record.title = latestTab.title || record.title;
+    record.favIconUrl = latestTab.favIconUrl || record.favIconUrl;
+    record.status = latestTab.status || record.status;
+    if (isBrowserErrorUrl(latestTab.url) && !record.errorText) {
+      record.errorText = 'Không thể tải trang';
+    }
+    record.updatedAt = Date.now();
+  }
+
+  if (!screenshot) {
+    return {
+      ok: false,
+      tabId,
+      tabInfo: record ? serializeRecord(record) : null,
+      error:
+        lastError instanceof Error
+          ? lastError.message
+          : 'Không thể chụp ảnh màn hình tab này (trang nội bộ trình duyệt không hỗ trợ chụp).',
+    };
+  }
+
+  return {
+    ok: true,
+    tabId,
+    screenshot,
+    capturedAt: Date.now(),
+    tabInfo: record ? serializeRecord(record) : null,
+  };
+}
+
+async function restoreOriginTab(sender) {
+  const originTabId = sender?.tab?.id;
+  const originWindowId = sender?.tab?.windowId;
+  if (typeof originTabId === 'number') {
+    try {
+      await chrome.tabs.update(originTabId, { active: true });
+    } catch {
+      // Bỏ qua nếu tab gốc đã đóng
+    }
+  }
+  if (typeof originWindowId === 'number') {
+    try {
+      await chrome.windows.update(originWindowId, { focused: true });
+    } catch {
+      // Bỏ qua
+    }
+  }
+}
+
+async function handleCaptureTab(payload, sender) {
+  registerSubscriber(sender);
+  const tabId = payload?.tabId;
+  if (typeof tabId !== 'number') {
+    return { ok: false, error: 'Thiếu tabId hợp lệ.' };
+  }
+
+  try {
+    return await captureSingleTabInternal(tabId);
+  } finally {
+    await restoreOriginTab(sender);
+  }
+}
+
+async function handleCaptureAll(payload, sender) {
+  registerSubscriber(sender);
+  const tabIds = Array.isArray(payload?.tabIds)
+    ? payload.tabIds.filter((id) => typeof id === 'number')
+    : [];
+
+  if (tabIds.length === 0) {
+    return { ok: true, capturedCount: 0, failedCount: 0, aborted: false };
+  }
+
+  captureAborted = false;
+  let capturedCount = 0;
+  let failedCount = 0;
+
+  try {
+    for (let i = 0; i < tabIds.length; i += 1) {
+      if (captureAborted) break;
+
+      const tabId = tabIds[i];
+      const result = await captureSingleTabInternal(tabId);
+
+      if (result.ok) {
+        capturedCount += 1;
+      } else {
+        failedCount += 1;
+      }
+
+      // Đẩy ảnh chụp từng ô về Web ngay lập tức để người dùng thấy lưới Camera cập nhật dần
+      broadcastToSubscribers('MANAGETAB_CAPTURE_PROGRESS', {
+        tabId,
+        index: i + 1,
+        total: tabIds.length,
+        ok: result.ok,
+        screenshot: result.screenshot || null,
+        capturedAt: result.capturedAt || Date.now(),
+        tabInfo: result.tabInfo || null,
+        error: result.error || null,
+      });
+    }
+
+    return {
+      ok: true,
+      capturedCount,
+      failedCount,
+      aborted: captureAborted,
+    };
+  } finally {
+    await restoreOriginTab(sender);
+  }
+}
+
+async function handleFocusTab(payload, sender) {
+  registerSubscriber(sender);
+  const tabId = payload?.tabId;
+  if (typeof tabId !== 'number') {
+    return { ok: false, error: 'Thiếu tabId.' };
+  }
+
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    await chrome.tabs.update(tabId, { active: true });
+    if (typeof tab.windowId === 'number') {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    }
+    return { ok: true };
+  } catch {
+    const rec = monitoredTabs.get(tabId);
+    if (rec) {
+      rec.closed = true;
+      rec.status = 'closed';
+      notifyTabRecord(rec);
+    }
+    return { ok: false, error: 'Tab này đã bị đóng trên trình duyệt.' };
+  }
+}
+
+async function handleReloadTab(payload, sender) {
+  registerSubscriber(sender);
+  const tabId = payload?.tabId;
+  if (typeof tabId !== 'number') {
+    return { ok: false, error: 'Thiếu tabId.' };
+  }
+
+  try {
+    const rec = monitoredTabs.get(tabId);
+    if (rec) {
+      rec.status = 'loading';
+      rec.httpStatus = null;
+      rec.errorText = null;
+      notifyTabRecord(rec);
+    }
+    await chrome.tabs.reload(tabId);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Không thể tải lại tab (tab có thể đã bị đóng).' };
+  }
+}
+
+async function handleCloseTabs(payload, sender) {
+  registerSubscriber(sender);
+  const tabIds = Array.isArray(payload?.tabIds)
+    ? payload.tabIds.filter((id) => typeof id === 'number')
+    : [];
+
+  if (tabIds.length === 0) {
+    return { ok: true, closedCount: 0 };
+  }
+
+  let closedCount = 0;
+  for (const tabId of tabIds) {
+    try {
+      await chrome.tabs.remove(tabId);
+      closedCount += 1;
+    } catch {
+      const rec = monitoredTabs.get(tabId);
+      if (rec) {
+        rec.closed = true;
+        rec.status = 'closed';
+        notifyTabRecord(rec);
+      }
+    }
+  }
+
+  return { ok: true, closedCount };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') {
     return false;
@@ -307,10 +800,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse(await handleOpenUrls(message.payload, sender));
           break;
         case 'MANAGETAB_UNGROUP':
-          sendResponse(await handleUngroup(message.payload));
+          sendResponse(await handleUngroup(message.payload, sender));
           break;
         case 'MANAGETAB_CHECK_GROUP':
-          sendResponse(await handleCheckGroup(message.payload));
+          sendResponse(await handleCheckGroup(message.payload, sender));
+          break;
+        case 'MANAGETAB_SYNC_TABS':
+          sendResponse(await handleSyncTabs(message.payload, sender));
+          break;
+        case 'MANAGETAB_CAPTURE_TAB':
+          sendResponse(await handleCaptureTab(message.payload, sender));
+          break;
+        case 'MANAGETAB_CAPTURE_ALL':
+          sendResponse(await handleCaptureAll(message.payload, sender));
+          break;
+        case 'MANAGETAB_CANCEL_CAPTURE':
+          captureAborted = true;
+          sendResponse({ ok: true });
+          break;
+        case 'MANAGETAB_FOCUS_TAB':
+          sendResponse(await handleFocusTab(message.payload, sender));
+          break;
+        case 'MANAGETAB_RELOAD_TAB':
+          sendResponse(await handleReloadTab(message.payload, sender));
+          break;
+        case 'MANAGETAB_CLOSE_TABS':
+          sendResponse(await handleCloseTabs(message.payload, sender));
           break;
         default:
           sendResponse({
@@ -327,6 +842,5 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   })();
 
-  // Giữ kênh message mở cho phản hồi bất đồng bộ (async/await)
   return true;
 });

@@ -26,6 +26,7 @@ Mở file `extension/manifest.json` và thêm domain của bạn vào mảng `co
 Sau đó bấm nút **Reload (↻)** trên thẻ Extension tại `chrome://extensions/`.
 
 ## Quyền sử dụng
-- `tabs`: mở danh sách link và rã nhóm tab (`chrome.tabs.create`, `chrome.tabs.group`, `chrome.tabs.ungroup`).
+- `tabs`: mở danh sách link, rã nhóm tab, chuyển/tải lại/đóng tab và chụp ảnh màn hình tab thật (`captureVisibleTab`).
 - `tabGroups`: kiểm tra nhóm còn tồn tại, đặt tên và chọn màu cho Tab Group (`chrome.tabGroups.get`, `chrome.tabGroups.update`).
-- Hoạt động 100% cục bộ, không thu thập hay gửi dữ liệu ra ngoài.
+- `webRequest` & `webNavigation` + `<all_urls>`: phát hiện mã lỗi HTTP (404, 500...) và lỗi kết nối mạng (DNS, Timeout) cho lưới Camera Giám Sát.
+- Hoạt động 100% cục bộ trên trình duyệt của bạn, không thu thập hay gửi dữ liệu ra ngoài.
