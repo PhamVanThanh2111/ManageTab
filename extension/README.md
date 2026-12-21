@@ -9,7 +9,7 @@ Tiện ích mở rộng cho **Google Chrome** và **Microsoft Edge** giúp web a
 2. Bật công tắc **Developer mode** (Chế độ dành cho nhà phát triển) ở góc trên bên phải.
 3. Nhấn nút **Load unpacked** (Tải tiện ích đã giải nén).
 4. Chọn đúng thư mục `extension/` trong dự án này (thư mục chứa file `manifest.json`).
-5. Quay lại tab web **ManageTab** (`http://localhost:5173` hoặc trang GitHub Pages đã deploy) và nhấn **F5** để tải lại trang.
+5. Quay lại tab web **ManageTab** (`http://localhost:5173` hoặc trang Cloudflare Pages `*.pages.dev` đã deploy) và nhấn **F5** để tải lại trang.
 6. Khi thấy nhãn xanh **Đã kết nối Extension**, tính năng **Tab Groups** đã sẵn sàng!
 
 ### Trên Microsoft Edge
