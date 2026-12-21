@@ -1,3 +1,5 @@
+import type { TabGroupColor } from '../../utils/extensionBridge';
+
 export type OpenMode = 'all' | 'batch' | 'checklist';
 
 export type DelayOption = 0 | 200 | 500 | 1000;
@@ -34,4 +36,15 @@ export interface BulkUrlOpenerDraft {
   batchSize: number;
   delayMs: DelayOption;
   openedIds: string[];
+  /** Cấu hình Extension Tab Groups */
+  tabGroupEnabled: boolean;
+  tabGroupTitle: string;
+  tabGroupColor: TabGroupColor;
+  openInBackground: boolean;
+  activeGroupId: number | null;
+}
+
+export interface ExtensionNotice {
+  tone: 'success' | 'info' | 'warning' | 'error';
+  message: string;
 }

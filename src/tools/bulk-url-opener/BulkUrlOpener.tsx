@@ -10,11 +10,23 @@ import {
   X,
 } from 'lucide-react';
 import { detectDevice } from '../../utils/device';
+import {
+  isValidTabGroupColor,
+  useExtensionBridge,
+  type TabGroupColor,
+} from '../../utils/extensionBridge';
 import { readStorage, writeStorage } from '../../utils/storage';
 import { DevicePopupHint } from './components/DevicePopupHint';
 import { OpenModePanel } from './components/OpenModePanel';
+import { TabGroupPanel } from './components/TabGroupPanel';
 import { UrlStatsBar } from './components/UrlStatsBar';
-import type { BulkUrlOpenerDraft, DelayOption, OpenMode } from './types';
+import type {
+  BulkUrlOpenerDraft,
+  DelayOption,
+  ExtensionNotice,
+  OpenMode,
+  ParsedUrlItem,
+} from './types';
 import {
   copyTextToClipboard,
   getNextUnopenedBatch,
@@ -24,6 +36,7 @@ import {
 import { parseUrls } from './utils/urlParser';
 
 const DRAFT_STORAGE_KEY = 'tool:bulk-url-opener:draft';
+const DEFAULT_GROUP_TITLE = 'ManageTab Batch';
 
 const SAMPLE_URLS = [
   'github.com',
@@ -43,6 +56,11 @@ function getInitialDraft(isMobile: boolean): BulkUrlOpenerDraft {
     batchSize: isMobile ? 5 : 10,
     delayMs: 0,
     openedIds: [],
+    tabGroupEnabled: true,
+    tabGroupTitle: DEFAULT_GROUP_TITLE,
+    tabGroupColor: 'blue',
+    openInBackground: true,
+    activeGroupId: null,
   };
 
   const saved = readStorage<Partial<BulkUrlOpenerDraft> | null>(
@@ -52,7 +70,8 @@ function getInitialDraft(isMobile: boolean): BulkUrlOpenerDraft {
   if (!saved) return fallback;
 
   return {
-    rawInput: typeof saved.rawInput === 'string' ? saved.rawInput : fallback.rawInput,
+    rawInput:
+      typeof saved.rawInput === 'string' ? saved.rawInput : fallback.rawInput,
     removeDuplicates:
       typeof saved.removeDuplicates === 'boolean'
         ? saved.removeDuplicates
@@ -77,7 +96,54 @@ function getInitialDraft(isMobile: boolean): BulkUrlOpenerDraft {
     openedIds: Array.isArray(saved.openedIds)
       ? saved.openedIds.filter((id: unknown): id is string => typeof id === 'string')
       : [],
+    tabGroupEnabled:
+      typeof saved.tabGroupEnabled === 'boolean'
+        ? saved.tabGroupEnabled
+        : fallback.tabGroupEnabled,
+    tabGroupTitle:
+      typeof saved.tabGroupTitle === 'string'
+        ? saved.tabGroupTitle
+        : fallback.tabGroupTitle,
+    tabGroupColor: isValidTabGroupColor(saved.tabGroupColor)
+      ? saved.tabGroupColor
+      : fallback.tabGroupColor,
+    openInBackground:
+      typeof saved.openInBackground === 'boolean'
+        ? saved.openInBackground
+        : fallback.openInBackground,
+    activeGroupId:
+      typeof saved.activeGroupId === 'number' &&
+      Number.isInteger(saved.activeGroupId) &&
+      saved.activeGroupId >= 0
+        ? saved.activeGroupId
+        : null,
   };
+}
+
+/**
+ * Khớp danh sách URL trả về từ Extension với danh sách ParsedUrlItem theo thứ tự
+ * (xử lý chính xác cả khi tắt lọc trùng lặp).
+ */
+function matchOpenedUrlsToIds(
+  targets: ParsedUrlItem[],
+  openedUrls: string[],
+): string[] {
+  const buckets = new Map<string, string[]>();
+  for (const item of targets) {
+    const list = buckets.get(item.url) ?? [];
+    list.push(item.id);
+    buckets.set(item.url, list);
+  }
+
+  const matchedIds: string[] = [];
+  for (const url of openedUrls) {
+    const list = buckets.get(url);
+    if (list && list.length > 0) {
+      const id = list.shift();
+      if (id) matchedIds.push(id);
+    }
+  }
+  return matchedIds;
 }
 
 export function BulkUrlOpener() {
@@ -86,6 +152,7 @@ export function BulkUrlOpener() {
     () => getInitialDraft(device.isMobile),
     [device.isMobile],
   );
+  const extension = useExtensionBridge();
 
   const [rawInput, setRawInput] = useState<string>(initialDraft.rawInput);
   const [removeDuplicates, setRemoveDuplicates] = useState<boolean>(
@@ -96,8 +163,30 @@ export function BulkUrlOpener() {
   const [delayMs, setDelayMs] = useState<DelayOption>(initialDraft.delayMs);
   const [openedIds, setOpenedIds] = useState<string[]>(initialDraft.openedIds);
 
+  // Trạng thái Tab Groups (khi có ManageTab Extension)
+  const [tabGroupEnabled, setTabGroupEnabled] = useState<boolean>(
+    initialDraft.tabGroupEnabled,
+  );
+  const [tabGroupTitle, setTabGroupTitle] = useState<string>(
+    initialDraft.tabGroupTitle,
+  );
+  const [tabGroupColor, setTabGroupColor] = useState<TabGroupColor>(
+    initialDraft.tabGroupColor,
+  );
+  const [openInBackground, setOpenInBackground] = useState<boolean>(
+    initialDraft.openInBackground,
+  );
+  const [activeGroupId, setActiveGroupId] = useState<number | null>(
+    initialDraft.activeGroupId,
+  );
+
   const [showInvalidModal, setShowInvalidModal] = useState(false);
   const [copiedState, setCopiedState] = useState(false);
+  const [batchCancelled, setBatchCancelled] = useState(false);
+  const [isBusyOpening, setIsBusyOpening] = useState(false);
+  const [isUngrouping, setIsUngrouping] = useState(false);
+  const [extensionNotice, setExtensionNotice] =
+    useState<ExtensionNotice | null>(null);
   const [popupBlockNotice, setPopupBlockNotice] = useState<{
     openedCount: number;
     blockedCount: number;
@@ -107,13 +196,15 @@ export function BulkUrlOpener() {
     openedIds: string[];
   } | null>(null);
 
-  // Quản lý hàng đợi mở có delay (hỗ trợ hủy giữa chừng)
+  // Quản lý hàng đợi mở có delay (hỗ trợ hủy giữa chừng cho cả Web thường & Extension)
   const [openingProgress, setOpeningProgress] = useState<{
     current: number;
     total: number;
   } | null>(null);
   const timersRef = useRef<number[]>([]);
+  const cancelAsyncRef = useRef<boolean>(false);
   const undoTimerRef = useRef<number | null>(null);
+  const verifiedInitialGroupRef = useRef<boolean>(false);
 
   const parsed = useMemo(
     () => parseUrls(rawInput, removeDuplicates),
@@ -136,7 +227,31 @@ export function BulkUrlOpener() {
     return next;
   }, [openedIds, validIdSet]);
 
-  // Tự động lưu nháp & trạng thái vào localStorage
+  // Khi Extension vừa kết nối, xác minh xem activeGroupId lưu từ phiên trước có còn tồn tại không
+  useEffect(() => {
+    if (
+      !extension.status.connected ||
+      activeGroupId === null ||
+      verifiedInitialGroupRef.current
+    ) {
+      return;
+    }
+
+    verifiedInitialGroupRef.current = true;
+    let cancelled = false;
+
+    extension.checkGroup(activeGroupId).then((res) => {
+      if (!cancelled && res.ok && !res.exists) {
+        setActiveGroupId(null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeGroupId, extension]);
+
+  // Tự động lưu nháp & trạng thái Tab Group vào localStorage
   useEffect(() => {
     const draft: BulkUrlOpenerDraft = {
       rawInput,
@@ -145,19 +260,37 @@ export function BulkUrlOpener() {
       batchSize,
       delayMs,
       openedIds: Array.from(activeOpenedSet),
+      tabGroupEnabled,
+      tabGroupTitle,
+      tabGroupColor,
+      openInBackground,
+      activeGroupId,
     };
     writeStorage(DRAFT_STORAGE_KEY, draft);
-  }, [rawInput, removeDuplicates, openMode, batchSize, delayMs, activeOpenedSet]);
+  }, [
+    rawInput,
+    removeDuplicates,
+    openMode,
+    batchSize,
+    delayMs,
+    activeOpenedSet,
+    tabGroupEnabled,
+    tabGroupTitle,
+    tabGroupColor,
+    openInBackground,
+    activeGroupId,
+  ]);
 
   const cancelScheduledOpens = useCallback(() => {
+    cancelAsyncRef.current = true;
     for (const timerId of timersRef.current) {
       window.clearTimeout(timerId);
     }
     timersRef.current = [];
     setOpeningProgress(null);
+    setIsBusyOpening(false);
   }, []);
 
-  // Dọn dẹp timer khi unmount
   useEffect(() => {
     return () => {
       cancelScheduledOpens();
@@ -195,10 +328,84 @@ export function BulkUrlOpener() {
     });
   }, []);
 
+  /**
+   * Mở một tập URL thông qua ManageTab Extension (hỗ trợ cả Gom nhóm & Mở tab rời).
+   */
+  const openItemsWithExtension = useCallback(
+    async (targets: ParsedUrlItem[], isBatchAction: boolean) => {
+      if (targets.length === 0) return;
+
+      setIsBusyOpening(true);
+      setExtensionNotice(null);
+      const effectiveTitle = tabGroupTitle.trim() || DEFAULT_GROUP_TITLE;
+
+      try {
+        const result = await extension.openUrls({
+          urls: targets.map((item) => item.url),
+          useTabGroup: tabGroupEnabled,
+          groupTitle: effectiveTitle,
+          groupColor: tabGroupColor,
+          groupId: tabGroupEnabled ? activeGroupId : null,
+          activeInBackground: openInBackground,
+        });
+
+        const matchedIds = matchOpenedUrlsToIds(targets, result.openedUrls);
+        markManyOpened(matchedIds);
+
+        if (tabGroupEnabled && typeof result.groupId === 'number') {
+          setActiveGroupId(result.groupId);
+        }
+
+        if (!result.ok && result.error) {
+          setExtensionNotice({ tone: 'error', message: result.error });
+          return;
+        }
+
+        if (tabGroupEnabled && typeof result.groupId === 'number') {
+          if (result.groupRecreated) {
+            setExtensionNotice({
+              tone: 'info',
+              message: `Nhóm cũ đã bị đóng — Extension đã tự tạo nhóm mới "${effectiveTitle}" (#${result.groupId}) cho ${matchedIds.length} tab.`,
+            });
+          } else if (result.reusedGroup) {
+            setExtensionNotice({
+              tone: 'success',
+              message: `Đã thêm tiếp ${matchedIds.length} tab vào nhóm "${effectiveTitle}" (#${result.groupId}).`,
+            });
+          } else {
+            setExtensionNotice({
+              tone: 'success',
+              message: `Đã mở ${matchedIds.length} tab và gom vào nhóm mới "${effectiveTitle}" (#${result.groupId}).`,
+            });
+          }
+        } else if (matchedIds.length > 0) {
+          setExtensionNotice({
+            tone: 'info',
+            message: isBatchAction
+              ? `Đã mở ${matchedIds.length} tab rời qua Extension (chế độ gom nhóm đang tắt).`
+              : `Đã mở ${matchedIds.length} tab rời qua Extension.`,
+          });
+        }
+      } finally {
+        setIsBusyOpening(false);
+      }
+    },
+    [
+      activeGroupId,
+      extension,
+      markManyOpened,
+      openInBackground,
+      tabGroupColor,
+      tabGroupEnabled,
+      tabGroupTitle,
+    ],
+  );
+
   const handleOpenAll = useCallback(
-    (onlyUnopened: boolean) => {
+    async (onlyUnopened: boolean) => {
       cancelScheduledOpens();
       setPopupBlockNotice(null);
+      setExtensionNotice(null);
 
       const targets = onlyUnopened
         ? parsed.validItems.filter((item) => !activeOpenedSet.has(item.id))
@@ -206,7 +413,85 @@ export function BulkUrlOpener() {
 
       if (targets.length === 0) return;
 
-      // Mở đồng loạt 0ms ngay trong call-stack sự kiện click để hạn chế tối đa bị chặn pop-up
+      // Nhánh 1: Đã kết nối Chrome/Edge Extension
+      if (extension.status.connected) {
+        if (delayMs === 0) {
+          await openItemsWithExtension(targets, false);
+          return;
+        }
+
+        // Mở lần lượt theo delayMs qua Extension (vẫn gom chung 1 Tab Group và cho phép Dừng)
+        cancelAsyncRef.current = false;
+        setIsBusyOpening(true);
+        const effectiveTitle = tabGroupTitle.trim() || DEFAULT_GROUP_TITLE;
+        let runningGroupId = tabGroupEnabled ? activeGroupId : null;
+        let openedCount = 0;
+        let recreated = false;
+
+        try {
+          for (let i = 0; i < targets.length; i += 1) {
+            if (cancelAsyncRef.current) break;
+
+            setOpeningProgress({ current: i + 1, total: targets.length });
+            const item = targets[i];
+
+            const res = await extension.openUrls({
+              urls: [item.url],
+              useTabGroup: tabGroupEnabled,
+              groupTitle: effectiveTitle,
+              groupColor: tabGroupColor,
+              groupId: runningGroupId,
+              activeInBackground: openInBackground,
+            });
+
+            if (res.openedUrls.length > 0) {
+              openedCount += 1;
+              markManyOpened([item.id]);
+            }
+
+            if (tabGroupEnabled && typeof res.groupId === 'number') {
+              runningGroupId = res.groupId;
+              setActiveGroupId(res.groupId);
+              if (res.groupRecreated) recreated = true;
+            }
+
+            if (!res.ok && res.error) {
+              setExtensionNotice({ tone: 'error', message: res.error });
+              break;
+            }
+
+            if (i < targets.length - 1 && !cancelAsyncRef.current) {
+              await new Promise<void>((resolve) => {
+                const timerId = window.setTimeout(resolve, delayMs);
+                timersRef.current.push(timerId);
+              });
+            }
+          }
+
+          if (openedCount > 0 && !cancelAsyncRef.current) {
+            if (tabGroupEnabled && runningGroupId !== null) {
+              setExtensionNotice({
+                tone: recreated ? 'info' : 'success',
+                message: recreated
+                  ? `Nhóm cũ đã bị đóng — đã tự tạo nhóm mới "${effectiveTitle}" (#${runningGroupId}) cho ${openedCount} tab.`
+                  : `Đã mở xong ${openedCount} tab vào nhóm "${effectiveTitle}" (#${runningGroupId}).`,
+              });
+            } else {
+              setExtensionNotice({
+                tone: 'info',
+                message: `Đã mở xong ${openedCount} tab rời qua Extension.`,
+              });
+            }
+          }
+        } finally {
+          timersRef.current = [];
+          setOpeningProgress(null);
+          setIsBusyOpening(false);
+        }
+        return;
+      }
+
+      // Nhánh 2: Không có Extension (fallback window.open thuần trên Web / Mobile)
       if (delayMs === 0) {
         const result = openUrlsSync(targets);
         markManyOpened(result.openedIds);
@@ -229,7 +514,10 @@ export function BulkUrlOpener() {
         markManyOpened([targets[0].id]);
       } else {
         blockedInRun += 1;
-        setPopupBlockNotice({ openedCount: openedInRun, blockedCount: blockedInRun });
+        setPopupBlockNotice({
+          openedCount: openedInRun,
+          blockedCount: blockedInRun,
+        });
       }
 
       if (targets.length === 1) {
@@ -268,22 +556,36 @@ export function BulkUrlOpener() {
       timersRef.current = scheduled;
     },
     [
+      activeGroupId,
       activeOpenedSet,
       cancelScheduledOpens,
       delayMs,
+      extension,
       markManyOpened,
+      openInBackground,
+      openItemsWithExtension,
       parsed.validItems,
+      tabGroupColor,
+      tabGroupEnabled,
+      tabGroupTitle,
     ],
   );
 
-  const handleOpenNextBatch = useCallback(() => {
+  const handleOpenNextBatch = useCallback(async () => {
     setPopupBlockNotice(null);
+    setBatchCancelled(false);
     const batch = getNextUnopenedBatch(
       parsed.validItems,
       activeOpenedSet,
       batchSize,
     );
     if (batch.items.length === 0) return;
+
+    // Nếu có Extension => mở lô và nối tiếp vào activeGroupId (hoặc tự tạo mới nếu batch 1 / nhóm cũ đã đóng)
+    if (extension.status.connected) {
+      await openItemsWithExtension(batch.items, true);
+      return;
+    }
 
     const result = openUrlsSync(batch.items);
     markManyOpened(result.openedIds);
@@ -293,11 +595,76 @@ export function BulkUrlOpener() {
         blockedCount: result.blockedCount,
       });
     }
-  }, [activeOpenedSet, batchSize, markManyOpened, parsed.validItems]);
+  }, [
+    activeOpenedSet,
+    batchSize,
+    extension.status.connected,
+    markManyOpened,
+    openItemsWithExtension,
+    parsed.validItems,
+  ]);
+
+  const handleDetachGroup = useCallback(() => {
+    setActiveGroupId(null);
+    setExtensionNotice({
+      tone: 'info',
+      message:
+        'Đã ngắt kết nối nhóm hiện tại. Lần mở tiếp theo sẽ tạo một Tab Group mới.',
+    });
+  }, []);
+
+  const handleUngroupBrowser = useCallback(async () => {
+    if (activeGroupId === null || !extension.status.connected) return;
+    setIsUngrouping(true);
+    try {
+      const res = await extension.ungroup(activeGroupId);
+      if (!res.ok) {
+        setExtensionNotice({
+          tone: 'error',
+          message: res.error || 'Không thể rã nhóm trên trình duyệt.',
+        });
+        return;
+      }
+
+      setActiveGroupId(null);
+      if (res.alreadyClosed) {
+        setExtensionNotice({
+          tone: 'info',
+          message: 'Nhóm tab này đã bị đóng hoặc rã trên trình duyệt trước đó.',
+        });
+      } else {
+        setExtensionNotice({
+          tone: 'success',
+          message: `Đã rã ${res.ungroupedCount} tab về thành các tab rời (vẫn giữ nguyên trang đang mở).`,
+        });
+      }
+    } finally {
+      setIsUngrouping(false);
+    }
+  }, [activeGroupId, extension]);
+
+  const handleCancelBatch = useCallback(() => {
+    cancelScheduledOpens();
+    setPopupBlockNotice(null);
+    setBatchCancelled(true);
+  }, [cancelScheduledOpens]);
+
+  const handleResumeBatch = useCallback(() => {
+    setBatchCancelled(false);
+  }, []);
+
+  const handleResetBatchFromStart = useCallback(() => {
+    cancelScheduledOpens();
+    setPopupBlockNotice(null);
+    setBatchCancelled(false);
+    setOpenedIds([]);
+    setActiveGroupId(null);
+  }, [cancelScheduledOpens]);
 
   const handleResetOpened = useCallback(() => {
     cancelScheduledOpens();
     setPopupBlockNotice(null);
+    setBatchCancelled(false);
     setOpenedIds([]);
   }, [cancelScheduledOpens]);
 
@@ -305,6 +672,7 @@ export function BulkUrlOpener() {
     if (!rawInput.trim() && openedIds.length === 0) return;
     cancelScheduledOpens();
     setPopupBlockNotice(null);
+    setBatchCancelled(false);
 
     // Lưu bản tạm để người dùng có thể Hoàn tác nhanh trong 6 giây
     setUndoSnapshot({ rawInput, openedIds });
@@ -344,15 +712,41 @@ export function BulkUrlOpener() {
   const handleLoadSample = useCallback(() => {
     setRawInput(SAMPLE_URLS);
     setOpenedIds([]);
+    setBatchCancelled(false);
     setUndoSnapshot(null);
   }, []);
 
   return (
     <div className="space-y-4 sm:space-y-5">
-      {/* 1. Gợi ý bật quyền Pop-up theo thiết bị */}
-      <DevicePopupHint device={device} />
+      {/* 1. Gợi ý Pop-up theo thiết bị (tự ẩn khi Extension đã kết nối vì không còn bị chặn pop-up) */}
+      {!extension.status.connected && <DevicePopupHint device={device} />}
 
-      {/* 2. Khung nhập danh sách URL + Tiện ích nhanh */}
+      {/* 2. Kết nối ManageTab Extension & Cấu hình Tab Groups */}
+      <TabGroupPanel
+        device={device}
+        extensionStatus={extension.status}
+        tabGroupEnabled={tabGroupEnabled}
+        tabGroupTitle={tabGroupTitle}
+        tabGroupColor={tabGroupColor}
+        openInBackground={openInBackground}
+        activeGroupId={activeGroupId}
+        isUngrouping={isUngrouping}
+        notice={extensionNotice}
+        onRecheckExtension={() => {
+          void extension.recheckConnection();
+        }}
+        onToggleTabGroup={setTabGroupEnabled}
+        onChangeGroupTitle={setTabGroupTitle}
+        onChangeGroupColor={setTabGroupColor}
+        onToggleOpenInBackground={setOpenInBackground}
+        onDetachGroup={handleDetachGroup}
+        onUngroupBrowser={() => {
+          void handleUngroupBrowser();
+        }}
+        onDismissNotice={() => setExtensionNotice(null)}
+      />
+
+      {/* 3. Khung nhập danh sách URL + Tiện ích nhanh */}
       <section
         aria-label="Nhập danh sách đường dẫn"
         className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs sm:p-5 dark:border-slate-800 dark:bg-slate-900"
@@ -391,6 +785,7 @@ export function BulkUrlOpener() {
           value={rawInput}
           onChange={(e) => {
             setRawInput(e.target.value);
+            if (batchCancelled) setBatchCancelled(false);
             if (undoSnapshot) setUndoSnapshot(null);
           }}
           rows={6}
@@ -479,7 +874,7 @@ export function BulkUrlOpener() {
         </div>
       </section>
 
-      {/* 3. Thống kê trực tiếp */}
+      {/* 4. Thống kê trực tiếp */}
       <UrlStatsBar
         validCount={parsed.validItems.length}
         duplicateCount={parsed.duplicateCount}
@@ -529,7 +924,7 @@ export function BulkUrlOpener() {
         </section>
       )}
 
-      {/* 4. Chế độ mở link (All / Batch / Checklist) */}
+      {/* 5. Chế độ mở link (All / Batch / Checklist) */}
       <OpenModePanel
         device={device}
         items={parsed.validItems}
@@ -540,6 +935,11 @@ export function BulkUrlOpener() {
         isOpeningAll={openingProgress !== null}
         openingProgress={openingProgress}
         popupBlockNotice={popupBlockNotice}
+        extensionConnected={extension.status.connected}
+        tabGroupEnabled={tabGroupEnabled}
+        activeGroupId={activeGroupId}
+        isBusyOpening={isBusyOpening}
+        batchCancelled={batchCancelled}
         onDismissPopupNotice={() => setPopupBlockNotice(null)}
         onChangeMode={(mode) => {
           setOpenMode(mode);
@@ -547,9 +947,16 @@ export function BulkUrlOpener() {
         }}
         onChangeBatchSize={setBatchSize}
         onChangeDelayMs={setDelayMs}
-        onOpenAll={handleOpenAll}
+        onOpenAll={(onlyUnopened) => {
+          void handleOpenAll(onlyUnopened);
+        }}
         onCancelOpenAll={cancelScheduledOpens}
-        onOpenNextBatch={handleOpenNextBatch}
+        onOpenNextBatch={() => {
+          void handleOpenNextBatch();
+        }}
+        onCancelBatch={handleCancelBatch}
+        onResumeBatch={handleResumeBatch}
+        onResetBatchFromStart={handleResetBatchFromStart}
         onMarkOpened={handleMarkOpened}
         onToggleOpened={handleToggleOpened}
         onResetOpened={handleResetOpened}

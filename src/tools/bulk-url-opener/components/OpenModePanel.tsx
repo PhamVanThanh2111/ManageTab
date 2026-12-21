@@ -6,12 +6,14 @@ import {
   ExternalLink,
   Layers,
   ListChecks,
+  Play,
   Rocket,
   RotateCcw,
   ShieldAlert,
   Square,
   Timer,
   X,
+  XCircle,
 } from 'lucide-react';
 import type { DeviceInfo } from '../../../utils/device';
 import type { DelayOption, OpenMode, ParsedUrlItem } from '../types';
@@ -27,6 +29,11 @@ interface OpenModePanelProps {
   isOpeningAll: boolean;
   openingProgress: { current: number; total: number } | null;
   popupBlockNotice: { openedCount: number; blockedCount: number } | null;
+  extensionConnected: boolean;
+  tabGroupEnabled: boolean;
+  activeGroupId: number | null;
+  isBusyOpening: boolean;
+  batchCancelled: boolean;
   onDismissPopupNotice: () => void;
   onChangeMode: (mode: OpenMode) => void;
   onChangeBatchSize: (size: number) => void;
@@ -34,6 +41,9 @@ interface OpenModePanelProps {
   onOpenAll: (onlyUnopened: boolean) => void;
   onCancelOpenAll: () => void;
   onOpenNextBatch: () => void;
+  onCancelBatch: () => void;
+  onResumeBatch: () => void;
+  onResetBatchFromStart: () => void;
   onMarkOpened: (id: string) => void;
   onToggleOpened: (id: string) => void;
   onResetOpened: () => void;
@@ -60,6 +70,11 @@ export function OpenModePanel({
   isOpeningAll,
   openingProgress,
   popupBlockNotice,
+  extensionConnected,
+  tabGroupEnabled,
+  activeGroupId,
+  isBusyOpening,
+  batchCancelled,
   onDismissPopupNotice,
   onChangeMode,
   onChangeBatchSize,
@@ -67,6 +82,9 @@ export function OpenModePanel({
   onOpenAll,
   onCancelOpenAll,
   onOpenNextBatch,
+  onCancelBatch,
+  onResumeBatch,
+  onResetBatchFromStart,
   onMarkOpened,
   onToggleOpened,
   onResetOpened,
@@ -322,7 +340,7 @@ export function OpenModePanel({
                     ))}
                   </div>
 
-                  {delayMs > 0 && (
+                  {delayMs > 0 && !extensionConnected && (
                     <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300/70 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-200">
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                       <div>
@@ -332,6 +350,16 @@ export function OpenModePanel({
                         </code>{' '}
                         ngoài sự kiện click trực tiếp nên Chrome/Safari/Firefox có thể chặn pop-up. Hãy bật quyền cho phép Pop-up cho trang này hoặc chuyển về <strong>0ms</strong> / <strong>Batch Mode</strong>.
                       </div>
+                    </div>
+                  )}
+
+                  {delayMs > 0 && extensionConnected && (
+                    <div className="mt-3 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 p-3 text-xs leading-relaxed text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200">
+                      <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span>
+                        <strong>Extension đang kết nối:</strong> Các tab sẽ mở lần lượt mỗi {delayMs}ms qua Chrome API mà không bị chặn pop-up
+                        {tabGroupEnabled ? ' và tự động gom vào cùng 1 Tab Group.' : '.'}
+                      </span>
                     </div>
                   )}
 
@@ -362,8 +390,9 @@ export function OpenModePanel({
                     <>
                       <button
                         type="button"
+                        disabled={isBusyOpening}
                         onClick={() => onOpenAll(unopenedCount > 0 && openedCount > 0)}
-                        className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-700 active:scale-[0.99]"
+                        className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-60"
                       >
                         <Rocket className="h-4.5 w-4.5" />
                         <span>
@@ -376,8 +405,9 @@ export function OpenModePanel({
                       {openedCount > 0 && unopenedCount > 0 && (
                         <button
                           type="button"
+                          disabled={isBusyOpening}
                           onClick={() => onOpenAll(false)}
-                          className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 transition hover:bg-slate-100 active:scale-[0.99] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 transition hover:bg-slate-100 active:scale-[0.99] disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                         >
                           <ExternalLink className="h-4 w-4" />
                           <span>Mở lại cả {totalCount}</span>
@@ -443,21 +473,80 @@ export function OpenModePanel({
                   </div>
                 </div>
 
-                {nextBatch.items.length > 0 ? (
+                {nextBatch.items.length > 0 && batchCancelled ? (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-4 dark:border-amber-500/30 dark:bg-amber-950/30">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex items-start gap-2.5 text-amber-950 dark:text-amber-100">
+                        <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <div>
+                          <p className="text-sm font-semibold">
+                            Đã dừng phiên mở theo lô
+                          </p>
+                          <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-200/90">
+                            Đã mở <strong>{openedCount}/{totalCount}</strong> link · Đã hủy không mở{' '}
+                            <strong>{unopenedCount}</strong> link còn lại.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={onResumeBatch}
+                          className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-semibold text-white transition hover:bg-indigo-700 active:scale-95 sm:flex-none"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <span>Tiếp tục ({unopenedCount} link)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onResetBatchFromStart}
+                          className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 active:scale-95 sm:flex-none dark:border-amber-500/40 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950/60"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span>Đặt lại từ đầu</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : nextBatch.items.length > 0 ? (
                   <div className="space-y-3">
-                    <button
-                      type="button"
-                      onClick={onOpenNextBatch}
-                      className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-700 active:scale-[0.99]"
-                    >
-                      <Layers className="h-4.5 w-4.5" />
-                      <span>
-                        Mở lô tiếp theo ({nextBatch.startNumber}–{nextBatch.endNumber})
-                      </span>
-                      <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-xs">
-                        {nextBatch.items.length} link
-                      </span>
-                    </button>
+                    <div className="flex flex-col gap-2.5 sm:flex-row">
+                      <button
+                        type="button"
+                        disabled={isBusyOpening}
+                        onClick={onOpenNextBatch}
+                        className="inline-flex min-h-[52px] flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-60"
+                      >
+                        <Layers className="h-4.5 w-4.5" />
+                        <span>
+                          Mở lô tiếp theo ({nextBatch.startNumber}–{nextBatch.endNumber})
+                        </span>
+                        <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-xs">
+                          {nextBatch.items.length} link
+                        </span>
+                      </button>
+
+                      {openedCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={isBusyOpening}
+                          onClick={onCancelBatch}
+                          className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50/80 px-4 text-sm font-semibold text-rose-700 transition hover:bg-rose-100 active:scale-[0.99] disabled:opacity-60 dark:border-rose-500/35 dark:bg-rose-950/35 dark:text-rose-300 dark:hover:bg-rose-950/60"
+                        >
+                          <XCircle className="h-4.5 w-4.5" />
+                          <span>Hủy mở tiếp</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {extensionConnected && tabGroupEnabled && (
+                      <p className="text-center text-xs text-slate-500 dark:text-slate-400">
+                        {activeGroupId !== null
+                          ? `Lô này sẽ tự động thêm vào Tab Group hiện tại (#${activeGroupId}).`
+                          : 'Lô đầu tiên sẽ tạo Tab Group mới và tự động gắn cho các lô kế tiếp.'}
+                      </p>
+                    )}
 
                     {/* Xem trước các link trong lô sắp mở */}
                     <div className="rounded-xl border border-slate-200/80 bg-slate-50/50 p-3 dark:border-slate-800 dark:bg-slate-950/40">

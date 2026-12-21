@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "ManageTab Companion — Tab Groups Bridge",
+  "version": "1.0.0",
+  "description": "Kết nối hai chiều với web app ManageTab để mở hàng loạt link không bị chặn pop-up và tự động gom nhóm (Tab Groups) trên Chrome/Edge.",
+  "permissions": [
+    "tabs",
+    "tabGroups"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://*.github.io/*",
+        "https://*.vercel.app/*",
+        "https://*.netlify.app/*",
+        "https://*.pages.dev/*"
+      ],
+      "js": [
+        "content_script.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
