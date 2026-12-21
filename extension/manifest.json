@@ -18,7 +18,8 @@
         "https://*.github.io/*",
         "https://*.vercel.app/*",
         "https://*.netlify.app/*",
-        "https://*.pages.dev/*"
+        "https://*.pages.dev/*",
+        "https://*.workers.dev/*"
       ],
       "js": [
         "content_script.js"
