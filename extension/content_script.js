@@ -5,7 +5,13 @@
 (() => {
   const WEB_SOURCE = 'managetab-web';
   const EXT_SOURCE = 'managetab-extension';
-  const CAPABILITIES = ['tabs', 'tabGroups', 'tabMonitor', 'openOrFocus'];
+  const CAPABILITIES = [
+    'tabs',
+    'tabGroups',
+    'tabMonitor',
+    'openOrFocus',
+    'deepProbe',
+  ];
 
   const ALLOWED_REQUEST_TYPES = new Set([
     'MANAGETAB_PING',
@@ -20,6 +26,7 @@
     'MANAGETAB_RELOAD_TAB',
     'MANAGETAB_CLOSE_TABS',
     'MANAGETAB_OPEN_OR_FOCUS_URL',
+    'MANAGETAB_DEEP_PROBE',
   ]);
 
   const ALLOWED_PUSH_TYPES = new Set([

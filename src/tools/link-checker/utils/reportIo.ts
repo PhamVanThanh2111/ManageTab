@@ -11,9 +11,9 @@ import {
 function formatStatusLabel(status: CheckStatus): string {
   switch (status) {
     case 'ok':
-      return 'Vào được (Đã xác nhận)';
+      return 'OK (Đã xác nhận / HTTP 200)';
     case 'reachable':
-      return 'Có phản hồi (Auto-Probe)';
+      return 'Có tín hiệu (no-cors - cần kiểm tra mắt)';
     case 'timeout':
       return 'Lỗi - Timeout';
     case 'error':

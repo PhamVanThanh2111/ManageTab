@@ -9,6 +9,13 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import {
+  Button,
+  cn,
+  ToggleSwitch,
+  uiInput,
+  uiSurface,
+} from '../../components/ui';
 import { detectDevice } from '../../utils/device';
 import {
   isValidTabGroupColor,
@@ -1077,7 +1084,7 @@ export function BulkUrlOpener() {
       {/* 3. Khung nhập danh sách URL + Tiện ích nhanh */}
       <section
         aria-label="Nhập danh sách đường dẫn"
-        className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs sm:p-5 dark:border-slate-800 dark:bg-slate-900"
+        className={cn(uiSurface.card, 'p-4 sm:p-5')}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1097,14 +1104,14 @@ export function BulkUrlOpener() {
           </div>
 
           {!rawInput.trim() && (
-            <button
-              type="button"
+            <Button
+              variant="softPrimary"
+              size="sm"
               onClick={handleLoadSample}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 active:scale-95 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span>Dán mẫu thử</span>
-            </button>
+            </Button>
           )}
         </div>
 
@@ -1119,7 +1126,7 @@ export function BulkUrlOpener() {
           rows={6}
           spellCheck={false}
           placeholder={`Ví dụ:\ngithub.com\nhttps://react.dev, tailwindcss.com\nvnexpress.net`}
-          className="mt-3 block w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 font-mono text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-slate-700/80 dark:bg-slate-950/60 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:focus:bg-slate-950"
+          className={cn(uiInput.textarea, 'mt-3')}
         />
 
         {/* Banner Hoàn tác sau khi bấm Xóa tất cả */}
@@ -1138,19 +1145,13 @@ export function BulkUrlOpener() {
         )}
 
         {/* Tùy chọn lọc trùng + Thanh nút tiện ích */}
-        <div className="mt-3.5 flex flex-col gap-3 border-t border-slate-100 pt-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+        <div className={cn('mt-3.5 flex flex-col gap-3 border-t pt-3.5 sm:flex-row sm:items-center sm:justify-between', uiSurface.divider)}>
           {/* Switch Loại bỏ link trùng lặp */}
           <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2.5 select-none">
-            <span className="relative inline-flex items-center">
-              <input
-                type="checkbox"
-                checked={removeDuplicates}
-                onChange={(e) => setRemoveDuplicates(e.target.checked)}
-                className="peer sr-only"
-              />
-              <span className="h-6 w-11 rounded-full bg-slate-300 transition peer-checked:bg-indigo-600 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500 peer-focus-visible:ring-offset-2 dark:bg-slate-700 dark:peer-focus-visible:ring-offset-slate-900" />
-              <span className="absolute left-0.5 h-5 w-5 rounded-full bg-white shadow-xs transition peer-checked:translate-x-5" />
-            </span>
+            <ToggleSwitch
+              checked={removeDuplicates}
+              onChange={setRemoveDuplicates}
+            />
             <span className="text-sm font-medium text-slate-700 dark:text-slate-200">
               Loại bỏ link trùng lặp
             </span>
@@ -1158,11 +1159,12 @@ export function BulkUrlOpener() {
 
           {/* Nhóm nút tiện ích bổ sung */}
           <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="md"
               disabled={parsed.validItems.length === 0}
               onClick={handleCopyCleanList}
-              className="col-span-2 inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 sm:col-span-1 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              className="col-span-2 sm:col-span-1"
             >
               {copiedState ? (
                 <>
@@ -1177,27 +1179,27 @@ export function BulkUrlOpener() {
                   <span>Sao chép danh sách sạch</span>
                 </>
               )}
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="md"
               disabled={activeOpenedSet.size === 0}
               onClick={handleResetOpened}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <RotateCcw className="h-4 w-4" />
               <span>Reset đã mở</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="softDanger"
+              size="md"
               disabled={!rawInput.trim() && openedIds.length === 0}
               onClick={handleClearAll}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 dark:border-rose-500/30 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/60"
             >
               <Trash2 className="h-4 w-4" />
               <span>Xóa tất cả</span>
-            </button>
+            </Button>
           </div>
         </div>
       </section>

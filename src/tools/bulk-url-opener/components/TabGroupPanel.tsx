@@ -11,6 +11,14 @@ import {
   Ungroup,
   X,
 } from 'lucide-react';
+import {
+  Button,
+  cn,
+  ToggleSwitch,
+  uiAlert,
+  uiInput,
+  uiSurface,
+} from '../../../components/ui';
 import type { DeviceInfo } from '../../../utils/device';
 import {
   getTabGroupColorMeta,
@@ -94,23 +102,23 @@ export function TabGroupPanel({
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               disabled={extensionStatus.checking}
               onClick={onRecheckExtension}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 active:scale-95 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${extensionStatus.checking ? 'animate-spin' : ''}`}
               />
               <span>Kiểm tra lại</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="softPrimary"
+              size="sm"
               onClick={() => setShowInstallGuide((prev) => !prev)}
               aria-expanded={showInstallGuide}
-              className="inline-flex min-h-[38px] items-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
             >
               <span>Hướng dẫn cài</span>
               {showInstallGuide ? (
@@ -118,7 +126,7 @@ export function TabGroupPanel({
               ) : (
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -154,17 +162,6 @@ export function TabGroupPanel({
   const activeColorMeta = getTabGroupColorMeta(tabGroupColor);
   const effectiveTitle = tabGroupTitle.trim() || 'ManageTab Batch';
 
-  const noticeToneClasses: Record<ExtensionNotice['tone'], string> = {
-    success:
-      'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/40 dark:text-emerald-200',
-    info:
-      'border-sky-200 bg-sky-50 text-sky-900 dark:border-sky-500/30 dark:bg-sky-950/40 dark:text-sky-200',
-    warning:
-      'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-200',
-    error:
-      'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-200',
-  };
-
   return (
     <section
       aria-label="Cấu hình gom nhóm Tab Groups qua Extension"
@@ -195,8 +192,8 @@ export function TabGroupPanel({
       </div>
 
       {/* 2 Toggle chính: Bật gom nhóm & Mở chế độ nền */}
-      <div className="mt-4 grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 sm:grid-cols-2 dark:border-slate-800">
-        <label className="flex min-h-[48px] cursor-pointer items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 select-none dark:border-slate-800 dark:bg-slate-800/40">
+      <div className={cn('mt-4 grid grid-cols-1 gap-3 border-t pt-4 sm:grid-cols-2', uiSurface.divider)}>
+        <label className={cn(uiSurface.subtleBox, 'flex min-h-[48px] cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 select-none')}>
           <span className="min-w-0">
             <span className="block text-sm font-semibold text-slate-800 dark:text-slate-100">
               Tự động gom vào nhóm
@@ -207,19 +204,10 @@ export function TabGroupPanel({
                 : 'Đang tắt — các link tiếp theo mở thành tab rời'}
             </span>
           </span>
-          <span className="relative inline-flex shrink-0 items-center">
-            <input
-              type="checkbox"
-              checked={tabGroupEnabled}
-              onChange={(e) => onToggleTabGroup(e.target.checked)}
-              className="peer sr-only"
-            />
-            <span className="h-6 w-11 rounded-full bg-slate-300 transition peer-checked:bg-indigo-600 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500 peer-focus-visible:ring-offset-2 dark:bg-slate-700 dark:peer-focus-visible:ring-offset-slate-900" />
-            <span className="absolute left-0.5 h-5 w-5 rounded-full bg-white shadow-xs transition peer-checked:translate-x-5" />
-          </span>
+          <ToggleSwitch checked={tabGroupEnabled} onChange={onToggleTabGroup} />
         </label>
 
-        <label className="flex min-h-[48px] cursor-pointer items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 select-none dark:border-slate-800 dark:bg-slate-800/40">
+        <label className={cn(uiSurface.subtleBox, 'flex min-h-[48px] cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 select-none')}>
           <span className="min-w-0">
             <span className="block text-sm font-semibold text-slate-800 dark:text-slate-100">
               Mở tab ở chế độ nền
@@ -228,16 +216,10 @@ export function TabGroupPanel({
               Giữ nguyên trang ManageTab, tránh giật màn hình
             </span>
           </span>
-          <span className="relative inline-flex shrink-0 items-center">
-            <input
-              type="checkbox"
-              checked={openInBackground}
-              onChange={(e) => onToggleOpenInBackground(e.target.checked)}
-              className="peer sr-only"
-            />
-            <span className="h-6 w-11 rounded-full bg-slate-300 transition peer-checked:bg-indigo-600 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500 peer-focus-visible:ring-offset-2 dark:bg-slate-700 dark:peer-focus-visible:ring-offset-slate-900" />
-            <span className="absolute left-0.5 h-5 w-5 rounded-full bg-white shadow-xs transition peer-checked:translate-x-5" />
-          </span>
+          <ToggleSwitch
+            checked={openInBackground}
+            onChange={onToggleOpenInBackground}
+          />
         </label>
       </div>
 
@@ -258,7 +240,7 @@ export function TabGroupPanel({
               value={tabGroupTitle}
               onChange={(e) => onChangeGroupTitle(e.target.value)}
               placeholder="ManageTab Batch"
-              className="mt-1.5 block min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder:text-slate-500"
+              className={cn(uiInput.text, 'mt-1.5 min-h-[42px]')}
             />
           </div>
 
@@ -327,20 +309,16 @@ export function TabGroupPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onDetachGroup}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 active:scale-95 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
+            <Button variant="secondary" size="sm" onClick={onDetachGroup}>
               <Link2Off className="h-3.5 w-3.5" />
               <span>Ngắt kết nối nhóm</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="softWarning"
+              size="sm"
               disabled={isUngrouping}
               onClick={onUngroupBrowser}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 active:scale-95 disabled:opacity-50 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-950/70"
             >
               {isUngrouping ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -348,7 +326,7 @@ export function TabGroupPanel({
                 <Ungroup className="h-3.5 w-3.5" />
               )}
               <span>Rã nhóm trên trình duyệt</span>
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -357,7 +335,10 @@ export function TabGroupPanel({
       {notice && (
         <div
           role="status"
-          className={`mt-3.5 flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium ${noticeToneClasses[notice.tone]}`}
+          className={cn(
+            'mt-3.5 flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium',
+            uiAlert[notice.tone],
+          )}
         >
           <span>{notice.message}</span>
           <button

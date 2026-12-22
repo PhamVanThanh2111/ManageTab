@@ -21,9 +21,11 @@ export type CheckStatus =
 
 export interface DeviceCheckResult {
   status: CheckStatus;
+  /** Mã HTTP thật (khi quét bằng Extension Deep Probe) */
+  httpStatus?: number | null;
   /** Thời gian phản hồi (ms) nếu đo được */
   latencyMs: number | null;
-  /** Ghi chú chi tiết (lý do lỗi / xác nhận thủ công) */
+  /** Ghi chú chi tiết (lý do lỗi / tiêu đề trang / xác nhận thủ công) */
   detail: string;
   /** true nếu người dùng bấm xác nhận OK/Lỗi bằng tay */
   manual?: boolean;
@@ -48,7 +50,7 @@ export interface AuditLinkItem {
 }
 
 export type ProbeConcurrency = 4 | 6 | 8 | 10;
-export type ProbeTimeoutSec = 5 | 8 | 10 | 15;
+export type ProbeTimeoutSec = 8 | 10 | 15 | 30;
 
 export interface LinkCheckerDraft {
   rawInput: string;

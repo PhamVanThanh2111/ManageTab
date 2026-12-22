@@ -903,6 +903,183 @@ async function handleOpenOrFocusUrl(payload, sender) {
   }
 }
 
+// Các dấu hiệu phổ biến của trang lỗi / WAF chặn / trang cảnh báo chặn ISP (VN & TQ)
+const BLOCK_TITLE_PATTERNS = [
+  /403\s*forbidden/i,
+  /404\s*not\s*found/i,
+  /502\s*bad\s*gateway/i,
+  /503\s*service\s*(temporarily\s*)?unavailable/i,
+  /504\s*gateway\s*time/i,
+  /access\s*denied/i,
+  /attention\s*required.*cloudflare/i,
+  /just\s*a\s*moment/i,
+  /account\s*suspended/i,
+  /domain\s*(for\s*sale|expired|parked)/i,
+  /无法访问/,
+  /禁止访问/,
+  /已被拦截/,
+  /网站.*(关闭|维护|停止|拦截|阻断)/,
+  /未备案/,
+  /反诈/,
+  /安全提示/,
+];
+
+function extractHtmlTitle(htmlSnippet) {
+  if (typeof htmlSnippet !== 'string' || !htmlSnippet) return '';
+  const match = htmlSnippet.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match) return '';
+  return match[1].replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+/**
+ * Deep Probe chạy từ Extension Background (không bị CORS):
+ * Đọc chính xác HTTP status code, finalUrl, <title> và phát hiện trang trắng / trang chặn WAF/ISP.
+ */
+async function handleDeepProbe(payload, sender) {
+  registerSubscriber(sender);
+  const rawUrl = payload?.url;
+  const timeoutMs =
+    typeof payload?.timeoutMs === 'number' && payload.timeoutMs >= 1000
+      ? Math.min(30000, payload.timeoutMs)
+      : 8000;
+
+  if (!isSafeHttpUrl(rawUrl)) {
+    return {
+      ok: false,
+      status: 'error',
+      httpStatus: null,
+      latencyMs: null,
+      finalUrl: rawUrl || '',
+      title: '',
+      detail: 'Đường dẫn không hợp lệ',
+    };
+  }
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timerId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const response = await fetch(rawUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+
+    const elapsed = Math.max(1, Date.now() - startedAt);
+    const httpStatus = response.status;
+    const finalUrl = response.url || rawUrl;
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    let title = '';
+    let bodyLength = 0;
+    let bodySnippet = '';
+
+    // Chỉ đọc một phần nhỏ HTML/text để tránh tốn RAM với file lớn
+    if (
+      contentType.includes('text/') ||
+      contentType.includes('html') ||
+      contentType.includes('json') ||
+      contentType.includes('xml') ||
+      !contentType
+    ) {
+      try {
+        const text = await response.text();
+        bodyLength = text.trim().length;
+        bodySnippet = text.slice(0, 16384);
+        title = extractHtmlTitle(bodySnippet);
+      } catch {
+        // Bỏ qua lỗi đọc stream body
+      }
+    } else {
+      bodyLength = 100; // Tài nguyên binary hợp lệ (ảnh/pdf...)
+    }
+
+    if (httpStatus >= 400) {
+      return {
+        ok: true,
+        status: 'error',
+        httpStatus,
+        latencyMs: elapsed,
+        finalUrl,
+        title,
+        detail: `HTTP ${httpStatus}${title ? ` · ${title}` : ''}`,
+      };
+    }
+
+    if (bodyLength < 20) {
+      return {
+        ok: true,
+        status: 'error',
+        httpStatus,
+        latencyMs: elapsed,
+        finalUrl,
+        title,
+        detail: `Trang trắng / không có nội dung (HTTP ${httpStatus})`,
+      };
+    }
+
+    // Kiểm tra trang lỗi / WAF / chặn ISP ẩn sau mã HTTP 200
+    const matchedTitlePattern = BLOCK_TITLE_PATTERNS.find((re) => re.test(title));
+    if (matchedTitlePattern) {
+      return {
+        ok: true,
+        status: 'error',
+        httpStatus,
+        latencyMs: elapsed,
+        finalUrl,
+        title,
+        detail: `Bị chặn / Trang lỗi (HTTP ${httpStatus} · ${title})`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 'ok',
+      httpStatus,
+      latencyMs: elapsed,
+      finalUrl,
+      title,
+      detail: `HTTP ${httpStatus} (${elapsed}ms)${title ? ` · ${title}` : ''}`,
+    };
+  } catch (error) {
+    const elapsed = Math.max(1, Date.now() - startedAt);
+    if (timedOut) {
+      return {
+        ok: true,
+        status: 'timeout',
+        httpStatus: null,
+        latencyMs: elapsed,
+        finalUrl: rawUrl,
+        title: '',
+        detail: `Hết giờ (>${Math.round(timeoutMs / 1000)}s)`,
+      };
+    }
+
+    const msg = error instanceof Error ? error.message : '';
+    return {
+      ok: true,
+      status: 'error',
+      httpStatus: null,
+      latencyMs: elapsed,
+      finalUrl: rawUrl,
+      title: '',
+      detail: msg
+        ? `Không kết nối được (${msg})`
+        : 'Không kết nối được (DNS / SSL / Từ chối kết nối)',
+    };
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') {
     return false;
@@ -944,6 +1121,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         case 'MANAGETAB_OPEN_OR_FOCUS_URL':
           sendResponse(await handleOpenOrFocusUrl(message.payload, sender));
+          break;
+        case 'MANAGETAB_DEEP_PROBE':
+          sendResponse(await handleDeepProbe(message.payload, sender));
           break;
         default:
           sendResponse({

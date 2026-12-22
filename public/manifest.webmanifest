@@ -1,0 +1,10 @@
+{
+  "name": "ManageTab — Web Toolbox",
+  "short_name": "ManageTab",
+  "description": "Bộ công cụ mở hàng loạt link và kiểm tra khả năng truy cập đa thiết bị chạy 100% trên trình duyệt.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#4f46e5"
+}

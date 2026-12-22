@@ -49,7 +49,7 @@ export function Header({
                 )}
               </div>
               <p className="hidden truncate text-xs text-slate-500 sm:block dark:text-slate-400">
-                {activeTool.shortName} · 100% chạy trên trình duyệt
+                {activeTool.shortName}
               </p>
             </div>
           </div>

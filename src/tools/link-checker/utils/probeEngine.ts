@@ -1,20 +1,61 @@
+import type { ExtensionDeepProbeResult } from '../../../utils/extensionBridge';
 import type { DeviceCheckResult } from '../types';
 
+export type DeepProbeFn = (
+  url: string,
+  timeoutMs: number,
+) => Promise<ExtensionDeepProbeResult>;
+
 /**
- * Kiểm tra khả năng truy cập của 1 URL trực tiếp từ trình duyệt hiện tại
- * (đi qua đúng đường mạng LAN của PC hoặc VPN Kuaifan của iPhone).
- *
- * Dùng `fetch(..., { mode: 'no-cors', cache: 'no-store' })` kèm AbortController:
- * - Nếu server phản hồi trước timeout => `reachable` kèm độ trễ (ms).
- * - Nếu vượt timeout => `timeout` (đặc trưng khi GFW/VPN drop gói tin).
- * - Nếu reject nhanh => `error` (DNS chết, từ chối kết nối, lỗi SSL) hoặc `mixed_content`
- *   nếu đang chạy trang HTTPS mà probe link HTTP thuần.
+ * Kiểm tra khả năng truy cập của 1 URL trực tiếp từ thiết bị hiện tại:
+ * 1) Nếu có Extension Deep Probe (trên PC): gọi `fetch` thật không bị CORS từ Service Worker
+ *    => đọc chính xác HTTP status (200 vs 403/404/502/503), tiêu đề trang & phát hiện trang trắng / trang chặn!
+ * 2) Nếu không có Extension (trên iPhone / Android / Desktop chưa cài): dùng `fetch(..., { mode: 'no-cors' })`
+ *    => lọc chính xác lỗi mạng / DNS / SSL / Timeout; những link có phản hồi tầng mạng được gắn nhãn
+ *    `reachable` ("Có tín hiệu — chưa đọc được mã 403/404/502") để tránh báo nhầm là chắc chắn OK.
  */
 export async function probeSingleUrl(
   url: string,
   timeoutMs: number,
   outerSignal?: AbortSignal,
+  deepProbe?: DeepProbeFn,
 ): Promise<DeviceCheckResult> {
+  if (outerSignal?.aborted) {
+    return {
+      status: 'idle',
+      httpStatus: null,
+      latencyMs: null,
+      detail: '',
+      manual: false,
+      checkedAt: null,
+    };
+  }
+
+  // Nhánh 1: Deep Probe chính xác cao qua ManageTab Extension (v1.3.0+)
+  if (deepProbe) {
+    const res = await deepProbe(url, timeoutMs);
+    if (outerSignal?.aborted) {
+      return {
+        status: 'idle',
+        httpStatus: null,
+        latencyMs: null,
+        detail: '',
+        manual: false,
+        checkedAt: null,
+      };
+    }
+
+    return {
+      status: res.status,
+      httpStatus: res.httpStatus,
+      latencyMs: res.latencyMs,
+      detail: res.detail || res.error || '',
+      manual: false,
+      checkedAt: Date.now(),
+    };
+  }
+
+  // Nhánh 2: Network Probe (no-cors) thuần trình duyệt cho Android / iPhone
   const startedAt = performance.now();
   const isHttpsPage =
     typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -25,14 +66,6 @@ export async function probeSingleUrl(
 
   const onOuterAbort = () => controller.abort();
   if (outerSignal) {
-    if (outerSignal.aborted) {
-      return {
-        status: 'idle',
-        latencyMs: null,
-        detail: 'Đã hủy',
-        checkedAt: null,
-      };
-    }
     outerSignal.addEventListener('abort', onOuterAbort, { once: true });
   }
 
@@ -54,18 +87,19 @@ export async function probeSingleUrl(
     const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
     return {
       status: 'reachable',
+      httpStatus: null,
       latencyMs: elapsed,
-      detail: `Có phản hồi (${elapsed}ms)`,
+      detail: `Server có phản hồi (${elapsed}ms) — no-cors không đọc được mã 403/404/502, nên bấm mở xác nhận`,
       manual: false,
       checkedAt: Date.now(),
     };
   } catch {
     const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
 
-    // Bị người dùng bấm Dừng quét
     if (outerSignal?.aborted && !timedOut) {
       return {
         status: 'idle',
+        httpStatus: null,
         latencyMs: null,
         detail: '',
         manual: false,
@@ -76,6 +110,7 @@ export async function probeSingleUrl(
     if (timedOut) {
       return {
         status: 'timeout',
+        httpStatus: null,
         latencyMs: elapsed,
         detail: `Hết giờ (>${Math.round(timeoutMs / 1000)}s)`,
         manual: false,
@@ -83,12 +118,12 @@ export async function probeSingleUrl(
       };
     }
 
-    // Cảnh báo rõ khi trang web đang chạy HTTPS mà gọi link HTTP thuần (bị trình duyệt chặn Mixed Content)
     if (isHttpsPage && isHttpTarget && elapsed < 150) {
       return {
         status: 'mixed_content',
+        httpStatus: null,
         latencyMs: elapsed,
-        detail: 'Link HTTP bị chặn Mixed Content — bấm mở tab để kiểm tra',
+        detail: 'Link HTTP bị chặn Mixed Content trên trang HTTPS — bấm mở tab để kiểm tra',
         manual: false,
         checkedAt: Date.now(),
       };
@@ -96,6 +131,7 @@ export async function probeSingleUrl(
 
     return {
       status: 'error',
+      httpStatus: null,
       latencyMs: elapsed,
       detail: 'Không kết nối được (DNS / SSL / VPN chặn)',
       manual: false,
@@ -114,6 +150,7 @@ export interface ConcurrentProbeOptions {
   concurrency: number;
   timeoutMs: number;
   signal: AbortSignal;
+  deepProbe?: DeepProbeFn;
   onStartUrl: (url: string) => void;
   onResultUrl: (
     url: string,
@@ -124,13 +161,14 @@ export interface ConcurrentProbeOptions {
 }
 
 /**
- * Chạy pool kiểm tra song song `concurrency` luồng để quét 600–700 link nhanh và ổn định trên Safari iOS.
+ * Chạy pool kiểm tra song song `concurrency` luồng.
  */
 export async function runConcurrentProbePool({
   urls,
   concurrency,
   timeoutMs,
   signal,
+  deepProbe,
   onStartUrl,
   onResultUrl,
 }: ConcurrentProbeOptions): Promise<{ completed: number; aborted: boolean }> {
@@ -150,9 +188,8 @@ export async function runConcurrentProbePool({
       const url = urls[idx];
       onStartUrl(url);
 
-      const result = await probeSingleUrl(url, timeoutMs, signal);
+      const result = await probeSingleUrl(url, timeoutMs, signal, deepProbe);
       if (signal.aborted && result.status === 'idle') {
-        // Trả về idle để không ghi đè trạng thái khi người dùng bấm Dừng
         onResultUrl(url, result, completed, total);
         break;
       }

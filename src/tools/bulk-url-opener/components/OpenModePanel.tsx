@@ -15,6 +15,12 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import {
+  Button,
+  cn,
+  uiOptionChip,
+  uiSurface,
+} from '../../../components/ui';
 import type { DeviceInfo } from '../../../utils/device';
 import type { DelayOption, OpenMode, ParsedUrlItem } from '../types';
 import { getNextUnopenedBatch } from '../utils/popupOpener';
@@ -143,7 +149,7 @@ export function OpenModePanel({
   return (
     <section
       aria-label="Chế độ mở link"
-      className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs sm:p-5 dark:border-slate-800 dark:bg-slate-900"
+      className={cn(uiSurface.card, 'p-4 sm:p-5')}
     >
       {/* Header + Progress tổng */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -329,11 +335,10 @@ export function OpenModePanel({
                         type="button"
                         disabled={isOpeningAll}
                         onClick={() => onChangeDelayMs(opt.value)}
-                        className={`min-h-[44px] rounded-xl border px-3 text-xs font-medium transition active:scale-[0.98] disabled:opacity-50 ${
-                          delayMs === opt.value
-                            ? 'border-indigo-600 bg-indigo-600 text-white shadow-xs'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
-                        }`}
+                        className={cn(
+                          'min-h-[44px] rounded-xl border px-3 text-xs font-medium transition active:scale-[0.98] disabled:opacity-50',
+                          uiOptionChip(delayMs === opt.value),
+                        )}
                       >
                         {opt.label}
                       </button>
@@ -376,23 +381,25 @@ export function OpenModePanel({
                 {/* Nút hành động chính */}
                 <div className="flex flex-col gap-2.5 sm:flex-row">
                   {isOpeningAll ? (
-                    <button
-                      type="button"
+                    <Button
+                      variant="danger"
+                      size="lg"
                       onClick={onCancelOpenAll}
-                      className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-700 active:scale-[0.99]"
+                      className="flex-1"
                     >
                       <Square className="h-4 w-4 fill-current" />
                       <span>
                         Dừng mở ({openingProgress?.current ?? 0}/{openingProgress?.total ?? 0})
                       </span>
-                    </button>
+                    </Button>
                   ) : (
                     <>
-                      <button
-                        type="button"
+                      <Button
+                        variant="primary"
+                        size="lg"
                         disabled={isBusyOpening}
                         onClick={() => onOpenAll(unopenedCount > 0 && openedCount > 0)}
-                        className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-60"
+                        className="flex-1"
                       >
                         <Rocket className="h-4.5 w-4.5" />
                         <span>
@@ -400,18 +407,18 @@ export function OpenModePanel({
                             ? `Mở ${unopenedCount} link chưa mở`
                             : `Mở tất cả (${totalCount} link)`}
                         </span>
-                      </button>
+                      </Button>
 
                       {openedCount > 0 && unopenedCount > 0 && (
-                        <button
-                          type="button"
+                        <Button
+                          variant="secondary"
+                          size="lg"
                           disabled={isBusyOpening}
                           onClick={() => onOpenAll(false)}
-                          className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 transition hover:bg-slate-100 active:scale-[0.99] disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                         >
                           <ExternalLink className="h-4 w-4" />
                           <span>Mở lại cả {totalCount}</span>
-                        </button>
+                        </Button>
                       )}
                     </>
                   )}
@@ -441,11 +448,10 @@ export function OpenModePanel({
                         key={size}
                         type="button"
                         onClick={() => onChangeBatchSize(size)}
-                        className={`min-h-[44px] min-w-[54px] rounded-xl border px-3 text-sm font-semibold transition active:scale-[0.98] ${
-                          batchSize === size
-                            ? 'border-indigo-600 bg-indigo-600 text-white shadow-xs'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
-                        }`}
+                        className={cn(
+                          'min-h-[44px] min-w-[54px] rounded-xl border px-3 text-sm font-semibold transition active:scale-[0.98]',
+                          uiOptionChip(batchSize === size),
+                        )}
                       >
                         {size}
                       </button>
@@ -512,11 +518,12 @@ export function OpenModePanel({
                 ) : nextBatch.items.length > 0 ? (
                   <div className="space-y-3">
                     <div className="flex flex-col gap-2.5 sm:flex-row">
-                      <button
-                        type="button"
+                      <Button
+                        variant="primary"
+                        size="lg"
                         disabled={isBusyOpening}
                         onClick={onOpenNextBatch}
-                        className="inline-flex min-h-[52px] flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-60"
+                        className="min-h-[52px] flex-1"
                       >
                         <Layers className="h-4.5 w-4.5" />
                         <span>
@@ -525,18 +532,19 @@ export function OpenModePanel({
                         <span className="rounded-full bg-white/20 px-2 py-0.5 font-mono text-xs">
                           {nextBatch.items.length} link
                         </span>
-                      </button>
+                      </Button>
 
                       {openedCount > 0 && (
-                        <button
-                          type="button"
+                        <Button
+                          variant="softDanger"
+                          size="lg"
                           disabled={isBusyOpening}
                           onClick={onCancelBatch}
-                          className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50/80 px-4 text-sm font-semibold text-rose-700 transition hover:bg-rose-100 active:scale-[0.99] disabled:opacity-60 dark:border-rose-500/35 dark:bg-rose-950/35 dark:text-rose-300 dark:hover:bg-rose-950/60"
+                          className="min-h-[52px]"
                         >
                           <XCircle className="h-4.5 w-4.5" />
                           <span>Hủy mở tiếp</span>
-                        </button>
+                        </Button>
                       )}
                     </div>
 

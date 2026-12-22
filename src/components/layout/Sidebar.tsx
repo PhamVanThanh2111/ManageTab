@@ -1,4 +1,4 @@
-import { Layers, PlusCircle, X } from 'lucide-react';
+import { Layers, X } from 'lucide-react';
 import type { ToolConfig } from '../../config/tools';
 
 interface SidebarProps {
@@ -44,7 +44,7 @@ export function Sidebar({
                 ManageTab
               </span>
               <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Modular Web Toolbox
+                Web Toolbox
               </span>
             </div>
           </div>
@@ -106,23 +106,6 @@ export function Sidebar({
             })}
           </ul>
         </nav>
-
-        {/* Modularity Hint Footer */}
-        <div className="border-t border-slate-200/80 p-3 dark:border-slate-800/80">
-          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/80 p-3 dark:border-slate-700/80 dark:bg-slate-800/40">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
-              <PlusCircle className="h-4 w-4 text-indigo-500" />
-              <span>Sẵn sàng mở rộng</span>
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              Kiến trúc modular: thêm mini-tool mới trong{' '}
-              <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px] dark:bg-slate-700/80">
-                src/config/tools.ts
-              </code>
-              .
-            </p>
-          </div>
-        </div>
       </aside>
     </>
   );

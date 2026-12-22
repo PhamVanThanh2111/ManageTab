@@ -141,6 +141,7 @@ export interface ExtensionStatus {
   capabilities: string[];
   supportsMonitor: boolean;
   supportsOpenOrFocus: boolean;
+  supportsDeepProbe: boolean;
   checking: boolean;
 }
 
@@ -214,6 +215,17 @@ export interface ExtensionOpenOrFocusResult {
   ok: boolean;
   action?: 'focused' | 'opened';
   tabId?: number | null;
+  error?: string;
+}
+
+export interface ExtensionDeepProbeResult {
+  ok: boolean;
+  status: 'ok' | 'timeout' | 'error';
+  httpStatus: number | null;
+  latencyMs: number | null;
+  finalUrl: string;
+  title: string;
+  detail: string;
   error?: string;
 }
 
@@ -556,6 +568,40 @@ export async function openOrFocusUrlViaExtension(
 }
 
 /**
+ * Deep Probe qua Extension Background (không bị CORS):
+ * Đọc chính xác mã HTTP (200/403/404/502...), tiêu đề trang và phát hiện trang trắng / trang chặn.
+ */
+export async function deepProbeUrlViaExtension(
+  url: string,
+  timeoutMs: number,
+): Promise<ExtensionDeepProbeResult> {
+  try {
+    return await sendExtensionRequest<
+      { url: string; timeoutMs: number },
+      ExtensionDeepProbeResult
+    >(
+      'MANAGETAB_DEEP_PROBE',
+      'MANAGETAB_DEEP_PROBE_RESULT',
+      { url, timeoutMs },
+      timeoutMs + 3000,
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'error',
+      httpStatus: null,
+      latencyMs: null,
+      finalUrl: url,
+      title: '',
+      detail:
+        error instanceof Error
+          ? error.message
+          : 'Lỗi khi gọi Deep Probe qua Extension.',
+    };
+  }
+}
+
+/**
  * Đăng ký lắng nghe sự kiện đẩy thời gian thực từ Extension (`MANAGETAB_TAB_UPDATE` & `MANAGETAB_CAPTURE_PROGRESS`).
  */
 export function subscribeExtensionEvents(handlers: {
@@ -594,6 +640,7 @@ export function useExtensionBridge() {
     capabilities: [],
     supportsMonitor: false,
     supportsOpenOrFocus: false,
+    supportsDeepProbe: false,
     checking: true,
   });
 
@@ -606,6 +653,7 @@ export function useExtensionBridge() {
       capabilities: res.capabilities,
       supportsMonitor: res.capabilities.includes('tabMonitor'),
       supportsOpenOrFocus: res.capabilities.includes('openOrFocus'),
+      supportsDeepProbe: res.capabilities.includes('deepProbe'),
       checking: false,
     });
     return res.connected;
@@ -635,6 +683,7 @@ export function useExtensionBridge() {
           capabilities,
           supportsMonitor: capabilities.includes('tabMonitor'),
           supportsOpenOrFocus: capabilities.includes('openOrFocus'),
+          supportsDeepProbe: capabilities.includes('deepProbe'),
           checking: false,
         });
       }
@@ -653,6 +702,7 @@ export function useExtensionBridge() {
           capabilities: firstTry.capabilities,
           supportsMonitor: firstTry.capabilities.includes('tabMonitor'),
           supportsOpenOrFocus: firstTry.capabilities.includes('openOrFocus'),
+          supportsDeepProbe: firstTry.capabilities.includes('deepProbe'),
           checking: false,
         });
         return;
@@ -668,6 +718,7 @@ export function useExtensionBridge() {
           capabilities: secondTry.capabilities,
           supportsMonitor: secondTry.capabilities.includes('tabMonitor'),
           supportsOpenOrFocus: secondTry.capabilities.includes('openOrFocus'),
+          supportsDeepProbe: secondTry.capabilities.includes('deepProbe'),
           checking: false,
         });
       }, 350);
@@ -693,5 +744,6 @@ export function useExtensionBridge() {
     reloadTab: reloadTabViaExtension,
     closeTabs: closeTabsViaExtension,
     openOrFocusUrl: openOrFocusUrlViaExtension,
+    deepProbeUrl: deepProbeUrlViaExtension,
   };
 }

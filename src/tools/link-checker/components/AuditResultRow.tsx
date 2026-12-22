@@ -11,6 +11,7 @@ import {
   TabletSmartphone,
   X,
 } from 'lucide-react';
+import { Button } from '../../../components/ui';
 import {
   hasDeviceMismatch,
   isFailStatus,
@@ -53,7 +54,7 @@ function StatusBadge({
   isActiveSlot: boolean;
   icon: typeof Monitor;
 }) {
-  const { status, latencyMs, manual } = result;
+  const { status, httpStatus, latencyMs, manual } = result;
 
   let tone =
     'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400';
@@ -66,11 +67,15 @@ function StatusBadge({
   } else if (status === 'ok') {
     tone =
       'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-300';
-    text = manual ? 'OK (Tay)' : 'OK';
+    text = manual
+      ? 'OK (Tay)'
+      : httpStatus
+        ? `OK · ${httpStatus}${latencyMs !== null ? ` · ${latencyMs}ms` : ''}`
+        : 'OK';
   } else if (status === 'reachable') {
     tone =
-      'border-emerald-200 bg-emerald-50/80 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-300';
-    text = latencyMs !== null ? `Phản hồi · ${latencyMs}ms` : 'Phản hồi';
+      'border-sky-300 bg-sky-50/90 text-sky-800 dark:border-sky-500/40 dark:bg-sky-950/40 dark:text-sky-200';
+    text = latencyMs !== null ? `Có tín hiệu · ${latencyMs}ms` : 'Có tín hiệu';
   } else if (status === 'timeout') {
     tone =
       'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300';
@@ -78,7 +83,11 @@ function StatusBadge({
   } else if (status === 'error') {
     tone =
       'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300';
-    text = manual ? 'Lỗi (Tay)' : 'Lỗi mạng';
+    text = manual
+      ? 'Lỗi (Tay)'
+      : httpStatus && httpStatus >= 400
+        ? `HTTP ${httpStatus}`
+        : 'Lỗi kết nối';
   } else if (status === 'mixed_content') {
     tone =
       'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200';
@@ -225,35 +234,33 @@ export const AuditResultRow = memo(function AuditResultRow({
             <span className="sm:hidden">Mở</span>
           </a>
 
-          <button
-            type="button"
+          <Button
+            variant={activeResult.status === 'ok' ? 'success' : 'softSuccess'}
+            size="sm"
             onClick={() => onManualMark(item.url, activeSlot, 'ok')}
             title="Đánh dấu Vào được (OK)"
             aria-label={`Đánh dấu vào được cho ${item.hostname}`}
-            className={`inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition active:scale-95 sm:flex-none ${
-              activeResult.status === 'ok'
-                ? 'border-emerald-600 bg-emerald-600 text-white shadow-xs'
-                : 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-300 dark:hover:bg-emerald-950/60'
-            }`}
+            className="flex-1 sm:flex-none"
           >
             <Check className="h-3.5 w-3.5 stroke-[2.5]" />
             <span>OK</span>
-          </button>
+          </Button>
 
-          <button
-            type="button"
+          <Button
+            variant={
+              activeResult.status === 'error' && activeResult.manual
+                ? 'danger'
+                : 'softDanger'
+            }
+            size="sm"
             onClick={() => onManualMark(item.url, activeSlot, 'error')}
             title="Đánh dấu Lỗi (Không vào được)"
             aria-label={`Đánh dấu lỗi cho ${item.hostname}`}
-            className={`inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition active:scale-95 sm:flex-none ${
-              activeResult.status === 'error' && activeResult.manual
-                ? 'border-rose-600 bg-rose-600 text-white shadow-xs'
-                : 'border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/60'
-            }`}
+            className="flex-1 sm:flex-none"
           >
             <X className="h-3.5 w-3.5 stroke-[2.5]" />
             <span>Lỗi</span>
-          </button>
+          </Button>
 
           <button
             type="button"
