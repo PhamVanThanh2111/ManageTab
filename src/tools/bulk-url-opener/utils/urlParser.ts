@@ -8,6 +8,7 @@ import type {
 const BLOCKED_PROTOCOL_REGEX = /^(javascript|data|vbscript|file|blob):/i;
 const HAS_PROTOCOL_REGEX = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//;
 const IPV4_REGEX = /^(\d{1,3}\.){3}\d{1,3}$/;
+const MARKDOWN_LINK_REGEX = /^\[[^\]]*\]\(([^)]+)\)$/;
 
 /**
  * Kiểm tra hostname hợp lệ:
@@ -26,7 +27,6 @@ function isValidHostname(hostname: string): boolean {
     });
   }
 
-  // Domain phải chứa dấu chấm, không bắt đầu/kết thúc bằng dấu chấm hoặc gạch ngang
   if (
     !hostname.includes('.') ||
     hostname.startsWith('.') ||
@@ -53,13 +53,46 @@ function isValidHostname(hostname: string): boolean {
 }
 
 /**
- * Làm sạch ký tự bọc ngoài hay gặp khi copy từ chat/tài liệu (ngoặc kép, <url>, dấu chấm phẩy cuối)
+ * Làm sạch ký tự bọc ngoài hay gặp khi copy từ chat/tài liệu:
+ * - Bóc dạng Markdown `[text](url)`
+ * - Bóc dấu ngoặc kép, nháy đơn, `<url>`, `(url)` (chỉ cắt `)` thừa ở cuối khi ngoặc không cân bằng
+ *   để vẫn giữ nguyên URL có ngoặc hợp lệ như Wikipedia `.../React_(software)`).
  */
 function sanitizeToken(token: string): string {
-  return token
-    .trim()
+  let cleaned = token.trim();
+
+  const mdMatch = cleaned.match(MARKDOWN_LINK_REGEX);
+  if (mdMatch && mdMatch[1]) {
+    cleaned = mdMatch[1].trim();
+  }
+
+  cleaned = cleaned
     .replace(/^["'`(<[{]+/, '')
     .replace(/["'`>\]};]+$/, '');
+
+  // Cắt dấu `)` dư thừa ở cuối (ví dụ sau khi bóc `(` từ `(http://636963.com/)`)
+  while (cleaned.endsWith(')')) {
+    const openCount = (cleaned.match(/\(/g) ?? []).length;
+    const closeCount = (cleaned.match(/\)/g) ?? []).length;
+    if (closeCount > openCount) {
+      cleaned = cleaned.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+
+  return cleaned.trim();
+}
+
+/**
+ * Tạo khóa so sánh trùng lặp không phụ thuộc http/https và dấu `/` thừa ở cuối,
+ * nhưng VẪN phân biệt chính xác subdomain (`www.` vs không `www.`), port (`:6719` vs `:48102`) và path/query.
+ */
+function buildDedupeKey(url: URL): string {
+  const host = url.hostname.toLowerCase();
+  const port = url.port ? `:${url.port}` : '';
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  return `${host}${port}${pathname}${url.search}`;
 }
 
 /**
@@ -69,7 +102,9 @@ function sanitizeToken(token: string): string {
  */
 export function normalizeUrl(
   rawToken: string,
-): { url: URL; normalized: string } | { error: string } {
+):
+  | { url: URL; normalized: string; hasExplicitProtocol: boolean; dedupeKey: string }
+  | { error: string } {
   const cleaned = sanitizeToken(rawToken);
   if (!cleaned) {
     return { error: 'Chuỗi trống' };
@@ -79,9 +114,10 @@ export function normalizeUrl(
     return { error: 'Giao thức không được hỗ trợ' };
   }
 
+  const hasExplicitProtocol = HAS_PROTOCOL_REGEX.test(cleaned);
+
   // Bắt các trường hợp viết sai kiểu `mailto:a@b.com` hay `ftp:abc`
-  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(cleaned) && !HAS_PROTOCOL_REGEX.test(cleaned)) {
-    // Cho phép dạng `localhost:3000` hoặc `127.0.0.1:8080` hoặc `example.com:8443`
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(cleaned) && !hasExplicitProtocol) {
     const looksLikeHostPort =
       /^(localhost|(\d{1,3}\.){3}\d{1,3}|[a-z0-9-]+(\.[a-z0-9-]+)+):\d{1,5}(\/|$)/i.test(
         cleaned,
@@ -91,9 +127,7 @@ export function normalizeUrl(
     }
   }
 
-  const candidate = HAS_PROTOCOL_REGEX.test(cleaned)
-    ? cleaned
-    : `https://${cleaned}`;
+  const candidate = hasExplicitProtocol ? cleaned : `https://${cleaned}`;
 
   try {
     const parsed = new URL(candidate);
@@ -105,7 +139,12 @@ export function normalizeUrl(
       return { error: 'Tên miền không hợp lệ' };
     }
 
-    return { url: parsed, normalized: parsed.href };
+    return {
+      url: parsed,
+      normalized: parsed.href,
+      hasExplicitProtocol,
+      dedupeKey: buildDedupeKey(parsed),
+    };
   } catch {
     return { error: 'Định dạng URL không hợp lệ' };
   }
@@ -113,7 +152,9 @@ export function normalizeUrl(
 
 /**
  * Tách và phân tích danh sách URL từ nội dung textarea.
- * Hỗ trợ phân tách bằng xuống dòng, dấu phẩy hoặc khoảng trắng.
+ * - Hỗ trợ phân tách bằng xuống dòng, dấu phẩy hoặc khoảng trắng.
+ * - Tự nhận diện và gộp các link trùng nhau viết theo 2 kiểu (VD: `636963.com` và `(http://636963.com/)`).
+ * - Khi 1 bản thiếu protocol và bản trùng có protocol rõ ràng (`http://` / `https://`), ưu tiên giữ bản có protocol rõ ràng.
  */
 export function parseUrls(
   rawInput: string,
@@ -136,7 +177,10 @@ export function parseUrls(
 
   const validItems: ParsedUrlItem[] = [];
   const invalidItems: InvalidUrlItem[] = [];
-  const seenUrls = new Map<string, number>();
+  const seenByKey = new Map<
+    string,
+    { count: number; firstIndex: number; hadExplicitProtocol: boolean }
+  >();
   let duplicateCount = 0;
 
   for (const token of tokens) {
@@ -146,27 +190,49 @@ export function parseUrls(
       continue;
     }
 
-    const { url, normalized } = result;
-    const count = seenUrls.get(normalized) ?? 0;
+    const { url, normalized, hasExplicitProtocol, dedupeKey } = result;
+    const existing = seenByKey.get(dedupeKey);
+    const pathPart = `${url.pathname === '/' ? '' : url.pathname}${url.search}${url.hash}`;
+    const hostDisplay = url.port ? `${url.hostname}:${url.port}` : url.hostname;
 
-    if (count > 0) {
+    if (existing) {
       duplicateCount += 1;
+      existing.count += 1;
+
       if (removeDuplicates) {
+        // Nếu bản đầu tiên không ghi protocol (VD: `636963.com`) còn bản trùng ghi rõ (VD: `(http://636963.com/)`),
+        // cập nhật bản đang giữ sang đúng URL có protocol rõ ràng.
+        if (!existing.hadExplicitProtocol && hasExplicitProtocol) {
+          validItems[existing.firstIndex] = {
+            id: `${dedupeKey}::0`,
+            url: normalized,
+            hostname: hostDisplay,
+            displayPath: pathPart || '/',
+            raw: token,
+          };
+          existing.hadExplicitProtocol = true;
+        }
         continue;
       }
     }
 
-    seenUrls.set(normalized, count + 1);
-
-    const pathPart = `${url.pathname === '/' ? '' : url.pathname}${url.search}${url.hash}`;
-
-    validItems.push({
-      id: `${normalized}::${count}`,
+    const occurrenceIndex = existing ? existing.count - 1 : 0;
+    const item: ParsedUrlItem = {
+      id: `${dedupeKey}::${occurrenceIndex}`,
       url: normalized,
-      hostname: url.hostname.replace(/^www\./, ''),
+      hostname: hostDisplay,
       displayPath: pathPart || '/',
       raw: token,
-    });
+    };
+
+    const insertedIndex = validItems.push(item) - 1;
+    if (!existing) {
+      seenByKey.set(dedupeKey, {
+        count: 1,
+        firstIndex: insertedIndex,
+        hadExplicitProtocol: hasExplicitProtocol,
+      });
+    }
   }
 
   return {
