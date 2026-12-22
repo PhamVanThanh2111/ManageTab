@@ -55,94 +55,141 @@ export async function probeSingleUrl(
     };
   }
 
-  // Nhánh 2: Network Probe (no-cors) thuần trình duyệt cho Android / iPhone
-  const startedAt = performance.now();
+  // Nhánh 2: Network Probe (no-cors) thuần trình duyệt cho Android / iPhone chưa cài Extension
+  const runNoCorsAttempt = async (
+    attemptTimeoutMs: number,
+  ): Promise<
+    | { ok: true; elapsed: number }
+    | { ok: false; elapsed: number; timedOut: boolean; aborted: boolean }
+  > => {
+    const startedAt = performance.now();
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onOuterAbort = () => controller.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) {
+        return { ok: false, elapsed: 0, timedOut: false, aborted: true };
+      }
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    const timerId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, attemptTimeoutMs);
+
+    try {
+      await fetch(url, {
+        method: 'GET',
+        mode: 'no-cors',
+        cache: 'no-store',
+        credentials: 'omit',
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      return { ok: true, elapsed: Math.max(1, Math.round(performance.now() - startedAt)) };
+    } catch {
+      const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
+      return {
+        ok: false,
+        elapsed,
+        timedOut,
+        aborted: Boolean(outerSignal?.aborted && !timedOut),
+      };
+    } finally {
+      window.clearTimeout(timerId);
+      if (outerSignal) {
+        outerSignal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+  };
+
   const isHttpsPage =
     typeof window !== 'undefined' && window.location.protocol === 'https:';
   const isHttpTarget = url.startsWith('http://');
 
-  const controller = new AbortController();
-  let timedOut = false;
+  const first = await runNoCorsAttempt(timeoutMs);
 
-  const onOuterAbort = () => controller.abort();
-  if (outerSignal) {
-    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-  }
+  if (first.ok) {
+    // Nếu lần 1 phản hồi bất thường >= 8s (rất hay gặp ở CDN/proxy đợi origin chết rồi trả lỗi 502/522),
+    // chạy thêm 1 lần xác minh nhanh 6s để loại các link chập chờn / ERR_CONNECTION_CLOSED.
+    if (first.elapsed >= 8000) {
+      const verify = await runNoCorsAttempt(Math.min(6000, timeoutMs));
+      if (!verify.ok) {
+        if (verify.aborted) {
+          return {
+            status: 'idle',
+            httpStatus: null,
+            latencyMs: null,
+            detail: '',
+            manual: false,
+            checkedAt: null,
+          };
+        }
+        return {
+          status: 'error',
+          httpStatus: null,
+          latencyMs: first.elapsed,
+          detail: `Kết nối không ổn định / nghi lỗi proxy (lần 1: ${first.elapsed}ms, xác minh lại thất bại)`,
+          manual: false,
+          checkedAt: Date.now(),
+        };
+      }
+    }
 
-  const timerId = window.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
-  try {
-    await fetch(url, {
-      method: 'GET',
-      mode: 'no-cors',
-      cache: 'no-store',
-      credentials: 'omit',
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-
-    const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
     return {
       status: 'reachable',
       httpStatus: null,
-      latencyMs: elapsed,
-      detail: `Server có phản hồi (${elapsed}ms) — no-cors không đọc được mã 403/404/502, nên bấm mở xác nhận`,
+      latencyMs: first.elapsed,
+      detail: `Server có phản hồi (${first.elapsed}ms) — trình duyệt không có Extension nên chưa đọc được mã lỗi 403/502`,
       manual: false,
       checkedAt: Date.now(),
     };
-  } catch {
-    const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
-
-    if (outerSignal?.aborted && !timedOut) {
-      return {
-        status: 'idle',
-        httpStatus: null,
-        latencyMs: null,
-        detail: '',
-        manual: false,
-        checkedAt: null,
-      };
-    }
-
-    if (timedOut) {
-      return {
-        status: 'timeout',
-        httpStatus: null,
-        latencyMs: elapsed,
-        detail: `Hết giờ (>${Math.round(timeoutMs / 1000)}s)`,
-        manual: false,
-        checkedAt: Date.now(),
-      };
-    }
-
-    if (isHttpsPage && isHttpTarget && elapsed < 150) {
-      return {
-        status: 'mixed_content',
-        httpStatus: null,
-        latencyMs: elapsed,
-        detail: 'Link HTTP bị chặn Mixed Content trên trang HTTPS — bấm mở tab để kiểm tra',
-        manual: false,
-        checkedAt: Date.now(),
-      };
-    }
-
-    return {
-      status: 'error',
-      httpStatus: null,
-      latencyMs: elapsed,
-      detail: 'Không kết nối được (DNS / SSL / VPN chặn)',
-      manual: false,
-      checkedAt: Date.now(),
-    };
-  } finally {
-    window.clearTimeout(timerId);
-    if (outerSignal) {
-      outerSignal.removeEventListener('abort', onOuterAbort);
-    }
   }
+
+  if (first.aborted) {
+    return {
+      status: 'idle',
+      httpStatus: null,
+      latencyMs: null,
+      detail: '',
+      manual: false,
+      checkedAt: null,
+    };
+  }
+
+  if (first.timedOut) {
+    return {
+      status: 'timeout',
+      httpStatus: null,
+      latencyMs: first.elapsed,
+      detail: `Hết giờ (>${Math.round(timeoutMs / 1000)}s)`,
+      manual: false,
+      checkedAt: Date.now(),
+    };
+  }
+
+  if (isHttpsPage && isHttpTarget && first.elapsed < 150) {
+    return {
+      status: 'mixed_content',
+      httpStatus: null,
+      latencyMs: first.elapsed,
+      detail:
+        'Link HTTP bị chặn Mixed Content trên trang HTTPS — bấm mở tab để kiểm tra',
+      manual: false,
+      checkedAt: Date.now(),
+    };
+  }
+
+  return {
+    status: 'error',
+    httpStatus: null,
+    latencyMs: first.elapsed,
+    detail: 'Không kết nối được (DNS / SSL / VPN chặn)',
+    manual: false,
+    checkedAt: Date.now(),
+  };
 }
 
 export interface ConcurrentProbeOptions {

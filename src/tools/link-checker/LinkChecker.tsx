@@ -140,6 +140,10 @@ export function LinkChecker() {
   const [timeoutSec, setTimeoutSec] = useState<ProbeTimeoutSec>(
     initialDraft.timeoutSec,
   );
+  // Khi có Extension v1.4.0+: mặc định kiểm tra bằng Mở tab thật (chính xác 100% như mở tab riêng)
+  const [extensionProbeMode, setExtensionProbeMode] = useState<'tab' | 'fetch'>(
+    'tab',
+  );
   const [resultsByUrl, setResultsByUrl] = useState<
     Record<string, StoredDeviceResults>
   >(initialDraft.resultsByUrl);
@@ -300,22 +304,30 @@ export function LinkChecker() {
       setProbeProgress({ completed: 0, total: targetUrls.length, startedAt });
 
       try {
-        const useDeepProbe = extension.status.supportsDeepProbe
-          ? extension.deepProbeUrl
-          : undefined;
+        const useTabProbe =
+          extension.status.supportsTabProbe && extensionProbeMode === 'tab';
+        const activeProbeFn = useTabProbe
+          ? extension.tabProbeUrl
+          : extension.status.supportsDeepProbe
+            ? extension.deepProbeUrl
+            : undefined;
+        // Giới hạn tối đa 4 tab thật chạy song song để trình duyệt mượt, không giật RAM
+        const effectiveConcurrency = useTabProbe
+          ? Math.min(concurrency, 4)
+          : concurrency;
 
         const res = await runConcurrentProbePool({
           urls: targetUrls,
-          concurrency,
+          concurrency: effectiveConcurrency,
           timeoutMs: timeoutSec * 1000,
           signal: controller.signal,
-          deepProbe: useDeepProbe,
+          deepProbe: activeProbeFn,
           onStartUrl: (url) => {
             setSingleResult(url, slot, {
               status: 'checking',
               httpStatus: null,
               latencyMs: null,
-              detail: 'Đang kiểm tra...',
+              detail: useTabProbe ? 'Đang mở tab thật kiểm tra...' : 'Đang kiểm tra...',
               manual: false,
               checkedAt: null,
             });
@@ -327,9 +339,11 @@ export function LinkChecker() {
         });
 
         const slotLabel = DEVICE_SLOT_LABELS[slot].full;
-        const modeLabel = useDeepProbe
-          ? 'Deep Probe (HTTP + nội dung)'
-          : 'Network Probe (no-cors)';
+        const modeLabel = useTabProbe
+          ? 'Kiểm tra bằng Tab thật'
+          : extension.status.supportsDeepProbe
+            ? 'Deep Probe (Fetch)'
+            : 'Network Probe (no-cors)';
         if (res.aborted) {
           setBannerMessage({
             tone: 'info',
@@ -349,12 +363,15 @@ export function LinkChecker() {
         setProbeProgress(null);
       }
     },
-    [concurrency, extension, setSingleResult, timeoutSec],
+    [concurrency, extension, extensionProbeMode, setSingleResult, timeoutSec],
   );
 
   const handleStopProbe = useCallback(() => {
     abortControllerRef.current?.abort();
-  }, []);
+    if (extension.status.supportsTabProbe) {
+      void extension.cancelTabProbes();
+    }
+  }, [extension]);
 
   const handleStartProbeUnchecked = useCallback(() => {
     const unchecked = auditItems
@@ -403,11 +420,19 @@ export function LinkChecker() {
 
   const handleReprobeSingle = useCallback(
     async (url: string, slot: DeviceSlot) => {
+      const useTabProbe =
+        extension.status.supportsTabProbe && extensionProbeMode === 'tab';
+      const activeProbeFn = useTabProbe
+        ? extension.tabProbeUrl
+        : extension.status.supportsDeepProbe
+          ? extension.deepProbeUrl
+          : undefined;
+
       setSingleResult(url, slot, {
         status: 'checking',
         httpStatus: null,
         latencyMs: null,
-        detail: 'Đang kiểm tra...',
+        detail: useTabProbe ? 'Đang mở tab thật kiểm tra...' : 'Đang kiểm tra...',
         manual: false,
         checkedAt: null,
       });
@@ -415,11 +440,11 @@ export function LinkChecker() {
         url,
         timeoutSec * 1000,
         undefined,
-        extension.status.supportsDeepProbe ? extension.deepProbeUrl : undefined,
+        activeProbeFn,
       );
       setSingleResult(url, slot, res);
     },
-    [extension, setSingleResult, timeoutSec],
+    [extension, extensionProbeMode, setSingleResult, timeoutSec],
   );
 
   const handleResetActiveSlot = useCallback(() => {
@@ -706,13 +731,19 @@ export function LinkChecker() {
                 <h2 className="text-base font-semibold text-slate-900 dark:text-white">
                   Auto-Probe ({activeSlotLabel.full})
                 </h2>
-                {extension.status.supportsDeepProbe ? (
+                {extension.status.supportsTabProbe ? (
                   <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
-                    Deep Probe · Đọc HTTP &amp; Nội dung
+                    {extensionProbeMode === 'tab'
+                      ? 'Tab thật · Chính xác 100%'
+                      : 'Deep Probe · Fetch nhanh'}
+                  </span>
+                ) : extension.status.supportsDeepProbe ? (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                    Reload Extension (v1.4.0) để bật kiểm tra bằng Tab thật
                   </span>
                 ) : extension.status.connected ? (
                   <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-                    Cần Reload Extension (v1.3.0) để bật Deep Probe
+                    Cần Reload Extension (v1.4.0) để bật Tab thật
                   </span>
                 ) : (
                   <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
@@ -721,9 +752,11 @@ export function LinkChecker() {
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {extension.status.supportsDeepProbe
-                  ? 'Extension tự đọc mã HTTP (200 / 403 / 404 / 502...), tiêu đề trang và lọc trang trắng / trang bị chặn.'
-                  : 'Tự động lọc nhanh link chết mạng / Timeout / VPN chặn. Link có phản hồi sẽ gắn nhãn "Có tín hiệu" để bạn kiểm tra xác nhận.'}
+                {extension.status.supportsTabProbe && extensionProbeMode === 'tab'
+                  ? 'Extension mở tab thật ở chế độ nền, bắt đúng lỗi trình duyệt (ERR_CONNECTION_CLOSED, HTTP 403/502, trang trắng) rồi tự đóng tab.'
+                  : extension.status.supportsDeepProbe
+                    ? 'Extension tự đọc mã HTTP (200 / 403 / 404 / 502...), tiêu đề trang và lọc trang trắng / trang bị chặn.'
+                    : 'Kiểm tra kết nối trực tiếp qua mạng hiện tại kèm xác minh lại các link phản hồi chậm (>= 8s).'}
               </p>
             </div>
           </div>
@@ -738,6 +771,44 @@ export function LinkChecker() {
             <span>Reset cột {activeSlotLabel.short}</span>
           </Button>
         </div>
+
+        {/* Chọn phương thức kiểm tra khi có Extension v1.4.0+ */}
+        {extension.status.supportsTabProbe && (
+          <div className={cn(uiSurface.subtleBox, 'mt-4 flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between')}>
+            <div className="text-xs">
+              <span className="font-semibold text-slate-800 dark:text-slate-100">
+                Phương thức kiểm tra (Extension v{extension.status.version})
+              </span>
+              <p className="text-slate-500 dark:text-slate-400">
+                <strong>Mở tab thật</strong> cho kết quả giống 100% khi tự mở tab riêng (tối đa 4 tab nền song song, tự đóng ngay sau khi chấm).
+              </p>
+            </div>
+            <div className="grid shrink-0 grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={isProbing}
+                onClick={() => setExtensionProbeMode('tab')}
+                className={cn(
+                  'min-h-[38px] rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-50',
+                  uiOptionChip(extensionProbeMode === 'tab'),
+                )}
+              >
+                Mở tab thật (Chuẩn nhất)
+              </button>
+              <button
+                type="button"
+                disabled={isProbing}
+                onClick={() => setExtensionProbeMode('fetch')}
+                className={cn(
+                  'min-h-[38px] rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-50',
+                  uiOptionChip(extensionProbeMode === 'fetch'),
+                )}
+              >
+                Fetch nhanh
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Cấu hình luồng song song & Timeout */}
         <div className={cn(uiSurface.subtleBox, 'mt-4 grid grid-cols-1 gap-3 p-3.5 sm:grid-cols-2')}>
@@ -855,13 +926,17 @@ export function LinkChecker() {
         <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />
           <span>
-            {extension.status.supportsDeepProbe ? (
+            {extension.status.supportsTabProbe && extensionProbeMode === 'tab' ? (
               <>
-                <strong>Chế độ Deep Probe (PC + Extension v1.3.0):</strong> Tự động kiểm tra mã HTTP thật (phát hiện 403, 404, 502, 503), trang trắng và trang cảnh báo chặn WAF/nhà mạng mà không cần mở hàng trăm tab.
+                <strong>Chế độ Mở tab thật (Extension v1.4.0):</strong> Trình duyệt tự mở từng tab nền giống hệt thao tác mở tab riêng của bạn — bắt chính xác <code>ERR_CONNECTION_CLOSED</code>, <code>HTTP 403/404/502/522</code>, trang trắng và trang chặn WAF/nhà mạng, sau đó tự đóng tab tạm ngay lập tức.
+              </>
+            ) : extension.status.supportsDeepProbe ? (
+              <>
+                <strong>Chế độ Deep Probe (Fetch):</strong> Tự động kiểm tra mã HTTP thật (403, 404, 502, 503), trang trắng và tiêu đề trang chặn mà không mở tab. Nếu muốn giống 100% trình duyệt mở thật, hãy chuyển sang chế độ <strong>Mở tab thật</strong>.
               </>
             ) : (
               <>
-                <strong>Lưu ý kỹ thuật trên trình duyệt không có Extension:</strong> Do luật bảo mật CORS, <code>no-cors</code> chỉ biết server có phản hồi hay không (không đọc được trang lỗi 403/404/502 hay trang chặn ẩn sau HTTP 200). Do đó link có phản hồi sẽ gắn nhãn xanh dương <strong>Có tín hiệu</strong> (không báo nhầm là OK) để bạn bấm mở xác nhận rồi chấm <strong>OK / Lỗi</strong>.
+                <strong>Lưu ý trên trình duyệt không có Extension:</strong> Trình duyệt chặn đọc mã lỗi 403/502/522 qua <code>no-cors</code>. Hệ thống đã tự chạy xác minh 2 lần với các link chậm (&ge;8s) để loại bớt link chập chờn; muốn kết luận chính xác 100% như mở tab thật trên Android, hãy cài thư mục <code>extension/</code> vào trình duyệt hỗ trợ Extension (như Mises/Kiwi Browser).
               </>
             )}
           </span>

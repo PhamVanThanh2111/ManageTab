@@ -11,6 +11,7 @@
     'tabMonitor',
     'openOrFocus',
     'deepProbe',
+    'tabProbe',
   ];
 
   const ALLOWED_REQUEST_TYPES = new Set([
@@ -27,6 +28,8 @@
     'MANAGETAB_CLOSE_TABS',
     'MANAGETAB_OPEN_OR_FOCUS_URL',
     'MANAGETAB_DEEP_PROBE',
+    'MANAGETAB_TAB_PROBE',
+    'MANAGETAB_CANCEL_TAB_PROBES',
   ]);
 
   const ALLOWED_PUSH_TYPES = new Set([

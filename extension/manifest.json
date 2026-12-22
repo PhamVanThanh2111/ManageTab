@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "ManageTab Companion — Tab Groups & Camera Monitor",
-  "version": "1.3.0",
-  "description": "Kết nối hai chiều với web app ManageTab: mở hàng loạt link không bị chặn pop-up, tự động gom Tab Groups và giám sát lưới ảnh chụp các tab đang mở.",
+  "version": "1.4.0",
+  "description": "Kết nối hai chiều với web app ManageTab: mở hàng loạt link không bị chặn pop-up, tự động gom Tab Groups, Camera giám sát và kiểm tra link bằng tab thật.",
   "permissions": [
     "tabs",
     "tabGroups",
     "webRequest",
-    "webNavigation"
+    "webNavigation",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"

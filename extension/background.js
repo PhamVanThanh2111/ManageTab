@@ -27,6 +27,8 @@ let captureAborted = false;
 
 // Danh sách tab đang được ManageTab giám sát: Map<tabId, MonitoredTabRecord>
 const monitoredTabs = new Map();
+// Danh sách tab tạm đang chạy Real Tab Probe (mở nền -> đọc kết quả thật -> tự đóng): Map<tabId, ProbeEntry>
+const activeTabProbes = new Map();
 // Tập các tabId đang mở giao diện ManageTab để đẩy cập nhật thời gian thực
 const subscriberTabIds = new Set();
 
@@ -121,6 +123,12 @@ function notifyTabRecord(record) {
 
 chrome.webRequest.onCompleted.addListener(
   (details) => {
+    const probe = activeTabProbes.get(details.tabId);
+    if (probe) {
+      probe.httpStatus = details.statusCode;
+      probe.finalUrl = details.url || probe.finalUrl;
+    }
+
     const record = monitoredTabs.get(details.tabId);
     if (!record) return;
 
@@ -152,10 +160,19 @@ chrome.webNavigation.onBeforeNavigate.addListener((details) => {
 
 chrome.webNavigation.onErrorOccurred.addListener((details) => {
   if (details.frameId !== 0) return;
+
+  // ERR_ABORTED hay xảy ra khi trang redirect hợp lệ, chỉ ghi nhận các lỗi mạng thật
+  if (details.error !== 'net::ERR_ABORTED') {
+    const probe = activeTabProbes.get(details.tabId);
+    if (probe && !probe.navError) {
+      probe.navError = details.error || 'Lỗi kết nối mạng';
+      probe.onNavError?.();
+    }
+  }
+
   const record = monitoredTabs.get(details.tabId);
   if (!record) return;
 
-  // ERR_ABORTED hay xảy ra khi trang redirect hợp lệ, chỉ ghi nhận các lỗi mạng thật
   if (details.error === 'net::ERR_ABORTED') return;
 
   record.errorText = details.error || 'Lỗi kết nối mạng';
@@ -164,6 +181,11 @@ chrome.webNavigation.onErrorOccurred.addListener((details) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const probe = activeTabProbes.get(tabId);
+  if (probe && changeInfo.status === 'complete') {
+    probe.onComplete?.(tab);
+  }
+
   const record = monitoredTabs.get(tabId);
   if (!record) return;
 
@@ -207,6 +229,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const probe = activeTabProbes.get(tabId);
+  if (probe) {
+    probe.onRemoved?.();
+  }
+
   if (subscriberTabIds.has(tabId)) {
     subscriberTabIds.delete(tabId);
   }
@@ -1080,6 +1107,309 @@ async function handleDeepProbe(payload, sender) {
   }
 }
 
+/**
+ * Real Tab Probe: Mở 1 tab Chrome thật ở chế độ nền (`active: false`), chờ trình duyệt
+ * tải thật giống 100% khi người dùng mở tab riêng (bắt chính xác ERR_CONNECTION_CLOSED,
+ * DNS, SSL, HTTP 403/404/502/522, trang trắng JS, trang chặn WAF/ISP), sau đó tự đóng tab tạm.
+ */
+async function handleTabProbe(payload, sender) {
+  registerSubscriber(sender);
+  const rawUrl = payload?.url;
+  const timeoutMs =
+    typeof payload?.timeoutMs === 'number' && payload.timeoutMs >= 2000
+      ? Math.min(35000, payload.timeoutMs)
+      : 15000;
+
+  if (!isSafeHttpUrl(rawUrl)) {
+    return {
+      ok: false,
+      status: 'error',
+      httpStatus: null,
+      latencyMs: null,
+      finalUrl: rawUrl || '',
+      title: '',
+      detail: 'Đường dẫn không hợp lệ',
+    };
+  }
+
+  const startedAt = Date.now();
+  let tabId = null;
+
+  try {
+    const createProps = { url: rawUrl, active: false };
+    if (typeof sender?.tab?.windowId === 'number') {
+      createProps.windowId = sender.tab.windowId;
+    }
+
+    const createdTab = await chrome.tabs.create(createProps);
+    if (!createdTab || typeof createdTab.id !== 'number') {
+      return {
+        ok: false,
+        status: 'error',
+        httpStatus: null,
+        latencyMs: Date.now() - startedAt,
+        finalUrl: rawUrl,
+        title: '',
+        detail: 'Không thể tạo tab kiểm tra.',
+      };
+    }
+
+    tabId = createdTab.id;
+
+    return await new Promise((resolve) => {
+      let settled = false;
+      let settleTimer = null;
+
+      const finish = async (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (settleTimer) clearTimeout(settleTimer);
+        activeTabProbes.delete(tabId);
+        try {
+          await chrome.tabs.remove(tabId);
+        } catch {
+          // Tab có thể đã được đóng trước đó
+        }
+        resolve(result);
+      };
+
+      const evaluateLoadedTab = async (tabObj) => {
+        if (settled) return;
+        const elapsed = Math.max(1, Date.now() - startedAt);
+        const probeState = activeTabProbes.get(tabId);
+
+        let latestTab = tabObj;
+        try {
+          latestTab = await chrome.tabs.get(tabId);
+        } catch {
+          // Giữ tabObj nếu không đọc lại được
+        }
+
+        const finalUrl = latestTab?.url || probeState?.finalUrl || rawUrl;
+        const tabTitle = (latestTab?.title || '').trim();
+        const httpStatus = probeState?.httpStatus ?? null;
+        const navError = probeState?.navError ?? null;
+
+        // 1. Lỗi mạng trình duyệt thật (ERR_CONNECTION_CLOSED, ERR_NAME_NOT_RESOLVED, SSL...)
+        if (navError) {
+          await finish({
+            ok: true,
+            status: 'error',
+            httpStatus,
+            latencyMs: elapsed,
+            finalUrl,
+            title: tabTitle,
+            detail: `Lỗi trình duyệt (${navError})`,
+          });
+          return;
+        }
+
+        if (isBrowserErrorUrl(finalUrl)) {
+          await finish({
+            ok: true,
+            status: 'error',
+            httpStatus,
+            latencyMs: elapsed,
+            finalUrl,
+            title: tabTitle,
+            detail: 'Trình duyệt không thể truy cập trang web này',
+          });
+          return;
+        }
+
+        // 2. Mã lỗi HTTP 4xx / 5xx thật
+        if (typeof httpStatus === 'number' && httpStatus >= 400) {
+          await finish({
+            ok: true,
+            status: 'error',
+            httpStatus,
+            latencyMs: elapsed,
+            finalUrl,
+            title: tabTitle,
+            detail: `HTTP ${httpStatus}${tabTitle ? ` · ${tabTitle}` : ''}`,
+          });
+          return;
+        }
+
+        // 3. Kiểm tra nhanh DOM thật bên trong tab (phát hiện trang trắng hoặc trang chặn WAF/ISP)
+        let domCheck = null;
+        if (chrome.scripting?.executeScript) {
+          try {
+            const [{ result }] = await chrome.scripting.executeScript({
+              target: { tabId },
+              func: () => {
+                const title = (document.title || '').trim();
+                const text = (document.body?.innerText || '').trim();
+                const hasVisual = Boolean(
+                  document.querySelector(
+                    'img, svg, canvas, video, iframe, input, button, a',
+                  ),
+                );
+                return {
+                  title,
+                  textLen: text.length,
+                  hasVisual,
+                  snippet: text.slice(0, 500),
+                };
+              },
+            });
+            domCheck = result || null;
+          } catch {
+            // Một số trang hạn chế script vẫn đánh giá dựa trên httpStatus & tabTitle
+          }
+        }
+
+        const effectiveTitle = (domCheck?.title || tabTitle || '').trim();
+
+        if (domCheck && domCheck.textLen < 10 && !domCheck.hasVisual) {
+          await finish({
+            ok: true,
+            status: 'error',
+            httpStatus,
+            latencyMs: elapsed,
+            finalUrl,
+            title: effectiveTitle,
+            detail: `Trang trắng / không có nội dung${httpStatus ? ` (HTTP ${httpStatus})` : ''}`,
+          });
+          return;
+        }
+
+        const titleMatch = BLOCK_TITLE_PATTERNS.find((re) =>
+          re.test(effectiveTitle),
+        );
+        const shortBodyMatch =
+          domCheck && domCheck.textLen < 400
+            ? BLOCK_TITLE_PATTERNS.find((re) => re.test(domCheck.snippet))
+            : null;
+
+        if (titleMatch || shortBodyMatch) {
+          await finish({
+            ok: true,
+            status: 'error',
+            httpStatus,
+            latencyMs: elapsed,
+            finalUrl,
+            title: effectiveTitle,
+            detail: `Bị chặn / Trang lỗi${httpStatus ? ` (HTTP ${httpStatus})` : ''}${effectiveTitle ? ` · ${effectiveTitle}` : ''}`,
+          });
+          return;
+        }
+
+        await finish({
+          ok: true,
+          status: 'ok',
+          httpStatus: httpStatus ?? 200,
+          latencyMs: elapsed,
+          finalUrl,
+          title: effectiveTitle,
+          detail: `Tab thật OK · HTTP ${httpStatus ?? 200} (${elapsed}ms)${effectiveTitle ? ` · ${effectiveTitle}` : ''}`,
+        });
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        const probeState = activeTabProbes.get(tabId);
+        const elapsed = Math.max(1, Date.now() - startedAt);
+        if (probeState?.navError) {
+          void finish({
+            ok: true,
+            status: 'error',
+            httpStatus: probeState.httpStatus ?? null,
+            latencyMs: elapsed,
+            finalUrl: probeState.finalUrl || rawUrl,
+            title: '',
+            detail: `Lỗi trình duyệt (${probeState.navError})`,
+          });
+        } else {
+          void finish({
+            ok: true,
+            status: 'timeout',
+            httpStatus: probeState?.httpStatus ?? null,
+            latencyMs: elapsed,
+            finalUrl: probeState?.finalUrl || rawUrl,
+            title: '',
+            detail: `Hết giờ (>${Math.round(timeoutMs / 1000)}s)`,
+          });
+        }
+      }, timeoutMs);
+
+      activeTabProbes.set(tabId, {
+        httpStatus: null,
+        finalUrl: rawUrl,
+        navError: null,
+        onNavError: () => {
+          // Chờ 150ms phòng redirect rồi kết luận ngay không phải đợi hết timeout
+          if (settleTimer) clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => {
+            void evaluateLoadedTab(createdTab);
+          }, 150);
+        },
+        onComplete: (updatedTab) => {
+          if (settleTimer) clearTimeout(settleTimer);
+          // Chờ 350ms để JS trang web/redirect ngắn kịp render xong
+          settleTimer = setTimeout(() => {
+            void evaluateLoadedTab(updatedTab);
+          }, 350);
+        },
+        onRemoved: () => {
+          void finish({
+            ok: true,
+            status: 'error',
+            httpStatus: null,
+            latencyMs: Math.max(1, Date.now() - startedAt),
+            finalUrl: rawUrl,
+            title: '',
+            detail: 'Đã hủy kiểm tra',
+          });
+        },
+        cancel: () => {
+          void finish({
+            ok: false,
+            status: 'error',
+            httpStatus: null,
+            latencyMs: null,
+            finalUrl: rawUrl,
+            title: '',
+            detail: 'Đã dừng quét',
+          });
+        },
+      });
+    });
+  } catch (error) {
+    if (typeof tabId === 'number') {
+      activeTabProbes.delete(tabId);
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch {
+        // Bỏ qua
+      }
+    }
+    return {
+      ok: false,
+      status: 'error',
+      httpStatus: null,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      finalUrl: rawUrl,
+      title: '',
+      detail:
+        error instanceof Error
+          ? error.message
+          : 'Không thể kiểm tra bằng tab thật.',
+    };
+  }
+}
+
+async function handleCancelTabProbes() {
+  for (const probe of Array.from(activeTabProbes.values())) {
+    try {
+      probe.cancel?.();
+    } catch {
+      // Bỏ qua
+    }
+  }
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') {
     return false;
@@ -1124,6 +1454,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         case 'MANAGETAB_DEEP_PROBE':
           sendResponse(await handleDeepProbe(message.payload, sender));
+          break;
+        case 'MANAGETAB_TAB_PROBE':
+          sendResponse(await handleTabProbe(message.payload, sender));
+          break;
+        case 'MANAGETAB_CANCEL_TAB_PROBES':
+          sendResponse(await handleCancelTabProbes());
           break;
         default:
           sendResponse({
