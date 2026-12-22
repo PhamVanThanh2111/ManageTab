@@ -140,6 +140,7 @@ export interface ExtensionStatus {
   version: string | null;
   capabilities: string[];
   supportsMonitor: boolean;
+  supportsOpenOrFocus: boolean;
   checking: boolean;
 }
 
@@ -206,6 +207,13 @@ export interface ExtensionSyncTabsResult {
 export interface ExtensionSimpleResult {
   ok: boolean;
   closedCount?: number;
+  error?: string;
+}
+
+export interface ExtensionOpenOrFocusResult {
+  ok: boolean;
+  action?: 'focused' | 'opened';
+  tabId?: number | null;
   error?: string;
 }
 
@@ -523,6 +531,31 @@ export async function closeTabsViaExtension(
 }
 
 /**
+ * Kiểm tra các tab đang mở trên trình duyệt:
+ * nếu đã mở URL này thì chuyển thẳng qua tab đó, chưa có mới mở tab mới.
+ */
+export async function openOrFocusUrlViaExtension(
+  url: string,
+): Promise<ExtensionOpenOrFocusResult> {
+  try {
+    return await sendExtensionRequest<{ url: string }, ExtensionOpenOrFocusResult>(
+      'MANAGETAB_OPEN_OR_FOCUS_URL',
+      'MANAGETAB_OPEN_OR_FOCUS_URL_RESULT',
+      { url },
+      4000,
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Không thể kiểm tra hoặc mở tab qua Extension.',
+    };
+  }
+}
+
+/**
  * Đăng ký lắng nghe sự kiện đẩy thời gian thực từ Extension (`MANAGETAB_TAB_UPDATE` & `MANAGETAB_CAPTURE_PROGRESS`).
  */
 export function subscribeExtensionEvents(handlers: {
@@ -560,6 +593,7 @@ export function useExtensionBridge() {
     version: null,
     capabilities: [],
     supportsMonitor: false,
+    supportsOpenOrFocus: false,
     checking: true,
   });
 
@@ -571,6 +605,7 @@ export function useExtensionBridge() {
       version: res.version,
       capabilities: res.capabilities,
       supportsMonitor: res.capabilities.includes('tabMonitor'),
+      supportsOpenOrFocus: res.capabilities.includes('openOrFocus'),
       checking: false,
     });
     return res.connected;
@@ -599,6 +634,7 @@ export function useExtensionBridge() {
               : '1.0.0',
           capabilities,
           supportsMonitor: capabilities.includes('tabMonitor'),
+          supportsOpenOrFocus: capabilities.includes('openOrFocus'),
           checking: false,
         });
       }
@@ -616,6 +652,7 @@ export function useExtensionBridge() {
           version: firstTry.version,
           capabilities: firstTry.capabilities,
           supportsMonitor: firstTry.capabilities.includes('tabMonitor'),
+          supportsOpenOrFocus: firstTry.capabilities.includes('openOrFocus'),
           checking: false,
         });
         return;
@@ -630,6 +667,7 @@ export function useExtensionBridge() {
           version: secondTry.version,
           capabilities: secondTry.capabilities,
           supportsMonitor: secondTry.capabilities.includes('tabMonitor'),
+          supportsOpenOrFocus: secondTry.capabilities.includes('openOrFocus'),
           checking: false,
         });
       }, 350);
@@ -654,5 +692,6 @@ export function useExtensionBridge() {
     focusTab: focusTabViaExtension,
     reloadTab: reloadTabViaExtension,
     closeTabs: closeTabsViaExtension,
+    openOrFocusUrl: openOrFocusUrlViaExtension,
   };
 }

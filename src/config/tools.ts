@@ -1,6 +1,7 @@
 import type { ComponentType } from 'react';
-import { ExternalLink, type LucideIcon } from 'lucide-react';
+import { Activity, ExternalLink, type LucideIcon } from 'lucide-react';
 import { BulkUrlOpener } from '../tools/bulk-url-opener';
+import { LinkChecker } from '../tools/link-checker';
 
 export interface ToolConfig {
   /** Định danh duy nhất của công cụ */
@@ -35,8 +36,19 @@ export const TOOLS: ToolConfig[] = [
     route: '/bulk-url-opener',
     component: BulkUrlOpener,
     description:
-      'Mở nhiều đường dẫn cùng lúc, chia lô thông minh hoặc chạm mở nhanh tối ưu cho iPhone, Android và Desktop.',
+      'Mở nhiều đường dẫn cùng lúc, chia lô thông minh, gom Tab Groups và Camera giám sát trên Chrome/Edge.',
     badge: 'Sẵn sàng',
+  },
+  {
+    id: 'link-checker',
+    name: 'Link Checker',
+    shortName: 'Auto-Probe',
+    icon: Activity,
+    route: '/link-checker',
+    component: LinkChecker,
+    description:
+      'Quét sống/chết song song hàng trăm link trực tiếp trên PC (LAN), iPhone (VPN) và Android (VPN), đối chiếu chênh lệch và xuất báo cáo Excel.',
+    badge: 'Mới',
   },
 ];
 

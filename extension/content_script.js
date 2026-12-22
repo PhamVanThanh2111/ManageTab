@@ -5,7 +5,7 @@
 (() => {
   const WEB_SOURCE = 'managetab-web';
   const EXT_SOURCE = 'managetab-extension';
-  const CAPABILITIES = ['tabs', 'tabGroups', 'tabMonitor'];
+  const CAPABILITIES = ['tabs', 'tabGroups', 'tabMonitor', 'openOrFocus'];
 
   const ALLOWED_REQUEST_TYPES = new Set([
     'MANAGETAB_PING',
@@ -19,6 +19,7 @@
     'MANAGETAB_FOCUS_TAB',
     'MANAGETAB_RELOAD_TAB',
     'MANAGETAB_CLOSE_TABS',
+    'MANAGETAB_OPEN_OR_FOCUS_URL',
   ]);
 
   const ALLOWED_PUSH_TYPES = new Set([

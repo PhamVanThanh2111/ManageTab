@@ -788,6 +788,121 @@ async function handleCloseTabs(payload, sender) {
   return { ok: true, closedCount };
 }
 
+/**
+ * Chuẩn hóa URL để so khớp tab đang mở trên trình duyệt:
+ * - Bỏ `www.` ở hostname, bỏ dấu `/` cuối pathname, bỏ hash `#...`
+ * - Giữ nguyên pathname & query để không nhầm lẫn giữa các trang con khác nhau
+ */
+function parseComparableUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const port = u.port ? `:${u.port}` : '';
+    const pathname = u.pathname.replace(/\/+$/, '') || '/';
+    const search = u.search || '';
+    return {
+      hostPort: `${host}${port}`,
+      pathname,
+      search,
+      exactKey: `${host}${port}${pathname}${search}`,
+      isRootOnly: pathname === '/' && !search,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Kiểm tra tất cả các tab đang mở trên trình duyệt:
+ * - Nếu đã có tab mở URL này => chuyển thẳng (focus) sang tab đó (ưu tiên cùng cửa sổ hiện tại)
+ * - Nếu chưa có => mở tab mới bình thường
+ */
+async function handleOpenOrFocusUrl(payload, sender) {
+  registerSubscriber(sender);
+  const rawUrl = payload?.url;
+  if (!isSafeHttpUrl(rawUrl)) {
+    return { ok: false, error: 'Đường dẫn không hợp lệ.' };
+  }
+
+  const target = parseComparableUrl(rawUrl);
+  const currentWindowId = sender?.tab?.windowId;
+
+  try {
+    const allTabs = await chrome.tabs.query({});
+    let exactSameWindow = null;
+    let exactOtherWindow = null;
+    let rootSameWindow = null;
+    let rootOtherWindow = null;
+
+    for (const tab of allTabs) {
+      if (typeof tab.id !== 'number') continue;
+      // Kiểm tra cả tab.url lẫn tab.pendingUrl (khi tab đang tải dở)
+      const candidates = [tab.url, tab.pendingUrl].filter(Boolean);
+
+      for (const candidateUrl of candidates) {
+        const parsed = parseComparableUrl(candidateUrl);
+        if (!parsed || !target) continue;
+
+        const sameWin =
+          typeof currentWindowId === 'number' && tab.windowId === currentWindowId;
+
+        if (parsed.exactKey === target.exactKey) {
+          if (sameWin && !exactSameWindow) exactSameWindow = tab;
+          else if (!sameWin && !exactOtherWindow) exactOtherWindow = tab;
+          break;
+        }
+
+        // Nếu link bấm vào chỉ là trang chủ (VD: https://youtube.com/) thì khớp luôn tab trang chủ cùng domain (kể cả thêm query locale)
+        if (
+          target.isRootOnly &&
+          parsed.hostPort === target.hostPort &&
+          parsed.pathname === '/'
+        ) {
+          if (sameWin && !rootSameWindow) rootSameWindow = tab;
+          else if (!sameWin && !rootOtherWindow) rootOtherWindow = tab;
+          break;
+        }
+      }
+    }
+
+    const matchedTab =
+      exactSameWindow || exactOtherWindow || rootSameWindow || rootOtherWindow;
+
+    if (matchedTab && typeof matchedTab.id === 'number') {
+      await chrome.tabs.update(matchedTab.id, { active: true });
+      if (typeof matchedTab.windowId === 'number') {
+        await chrome.windows.update(matchedTab.windowId, { focused: true });
+      }
+      return {
+        ok: true,
+        action: 'focused',
+        tabId: matchedTab.id,
+      };
+    }
+
+    const createProps = { url: rawUrl, active: true };
+    if (typeof currentWindowId === 'number') {
+      createProps.windowId = currentWindowId;
+    }
+    const created = await chrome.tabs.create(createProps);
+    return {
+      ok: true,
+      action: 'opened',
+      tabId: created?.id ?? null,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Không thể kiểm tra hoặc mở tab.',
+    };
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') {
     return false;
@@ -826,6 +941,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         case 'MANAGETAB_CLOSE_TABS':
           sendResponse(await handleCloseTabs(message.payload, sender));
+          break;
+        case 'MANAGETAB_OPEN_OR_FOCUS_URL':
+          sendResponse(await handleOpenOrFocusUrl(message.payload, sender));
           break;
         default:
           sendResponse({
