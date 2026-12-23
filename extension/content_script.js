@@ -5,7 +5,7 @@
 (() => {
   const WEB_SOURCE = 'managetab-web';
   const EXT_SOURCE = 'managetab-extension';
-  const CAPABILITIES = [
+  const FALLBACK_CAPABILITIES = [
     'tabs',
     'tabGroups',
     'tabMonitor',
@@ -50,14 +50,31 @@
   }
 
   function getVersion() {
-    return chrome.runtime.getManifest?.().version || '1.1.0';
+    return chrome.runtime.getManifest?.().version || '1.4.1';
   }
 
-  // Thông báo sẵn sàng ngay khi content script được inject
-  postToWeb('MANAGETAB_PONG', null, {
-    version: getVersion(),
-    capabilities: CAPABILITIES,
-  });
+  // Kiểm tra background Service Worker thực sự còn sống (rất quan trọng trên Mises/Kiwi Android)
+  function pingBackground(requestId) {
+    try {
+      chrome.runtime.sendMessage({ type: 'MANAGETAB_BG_PING' }, (response) => {
+        if (chrome.runtime.lastError || !response || !response.ok) {
+          // Nếu background không phản hồi thì KHÔNG gửi PONG giả, tránh web gọi vào bị timeout hàng loạt
+          return;
+        }
+        postToWeb('MANAGETAB_PONG', requestId, {
+          version: response.version || getVersion(),
+          capabilities: Array.isArray(response.capabilities)
+            ? response.capabilities
+            : FALLBACK_CAPABILITIES,
+        });
+      });
+    } catch {
+      // Bỏ qua nếu extension context vừa bị reload
+    }
+  }
+
+  // Đánh thức background và thông báo sẵn sàng ngay khi content script được inject
+  pingBackground(null);
 
   // Nhận các sự kiện đẩy thời gian thực từ background.js (trạng thái tab, ảnh vừa chụp)
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -88,14 +105,7 @@
     }
 
     if (type === 'MANAGETAB_PING') {
-      try {
-        postToWeb('MANAGETAB_PONG', requestId, {
-          version: getVersion(),
-          capabilities: CAPABILITIES,
-        });
-      } catch {
-        // Bỏ qua nếu extension vừa reload
-      }
+      pingBackground(requestId);
       return;
     }
 

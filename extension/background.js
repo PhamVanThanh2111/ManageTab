@@ -119,136 +119,159 @@ function notifyTabRecord(record) {
   broadcastToSubscribers('MANAGETAB_TAB_UPDATE', serializeRecord(record));
 }
 
-// --- REAL-TIME TAB HEALTH LISTENERS ---
+// --- REAL-TIME TAB HEALTH LISTENERS (bọc kiểm tra an toàn để tương thích cả Mises/Kiwi Android) ---
 
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    const probe = activeTabProbes.get(details.tabId);
-    if (probe) {
-      probe.httpStatus = details.statusCode;
-      probe.finalUrl = details.url || probe.finalUrl;
+if (chrome.webRequest?.onCompleted?.addListener) {
+  try {
+    chrome.webRequest.onCompleted.addListener(
+      (details) => {
+        const probe = activeTabProbes.get(details.tabId);
+        if (probe) {
+          probe.httpStatus = details.statusCode;
+          probe.finalUrl = details.url || probe.finalUrl;
+        }
+
+        const record = monitoredTabs.get(details.tabId);
+        if (!record) return;
+
+        record.httpStatus = details.statusCode;
+        record.finalUrl = details.url || record.finalUrl;
+
+        if (details.statusCode >= 400) {
+          record.errorText = `HTTP ${details.statusCode}`;
+        } else if (record.errorText && record.errorText.startsWith('HTTP ')) {
+          record.errorText = null;
+        }
+
+        notifyTabRecord(record);
+      },
+      { urls: ['<all_urls>'], types: ['main_frame'] },
+    );
+  } catch {
+    // Bỏ qua nếu trình duyệt di động hạn chế webRequest
+  }
+}
+
+if (chrome.webNavigation?.onBeforeNavigate?.addListener) {
+  try {
+    chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+      if (details.frameId !== 0) return;
+      const record = monitoredTabs.get(details.tabId);
+      if (!record) return;
+
+      // Bắt đầu tải trang mới (hoặc reload) => reset lỗi cũ
+      record.status = 'loading';
+      record.httpStatus = null;
+      record.errorText = null;
+      notifyTabRecord(record);
+    });
+  } catch {
+    // Bỏ qua nếu trình duyệt không hỗ trợ webNavigation
+  }
+}
+
+if (chrome.webNavigation?.onErrorOccurred?.addListener) {
+  try {
+    chrome.webNavigation.onErrorOccurred.addListener((details) => {
+      if (details.frameId !== 0) return;
+
+      // ERR_ABORTED hay xảy ra khi trang redirect hợp lệ, chỉ ghi nhận các lỗi mạng thật
+      if (details.error !== 'net::ERR_ABORTED') {
+        const probe = activeTabProbes.get(details.tabId);
+        if (probe && !probe.navError) {
+          probe.navError = details.error || 'Lỗi kết nối mạng';
+          probe.onNavError?.();
+        }
+      }
+
+      const record = monitoredTabs.get(details.tabId);
+      if (!record) return;
+
+      if (details.error === 'net::ERR_ABORTED') return;
+
+      record.errorText = details.error || 'Lỗi kết nối mạng';
+      record.status = 'complete';
+      notifyTabRecord(record);
+    });
+  } catch {
+    // Bỏ qua nếu trình duyệt không hỗ trợ webNavigation
+  }
+}
+
+if (chrome.tabs?.onUpdated?.addListener) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    const probe = activeTabProbes.get(tabId);
+    if (probe && changeInfo.status === 'complete') {
+      probe.onComplete?.(tab);
     }
 
-    const record = monitoredTabs.get(details.tabId);
+    const record = monitoredTabs.get(tabId);
     if (!record) return;
 
-    record.httpStatus = details.statusCode;
-    record.finalUrl = details.url || record.finalUrl;
+    let changed = false;
 
-    if (details.statusCode >= 400) {
-      record.errorText = `HTTP ${details.statusCode}`;
-    } else if (record.errorText && record.errorText.startsWith('HTTP ')) {
-      record.errorText = null;
-    }
-
-    notifyTabRecord(record);
-  },
-  { urls: ['<all_urls>'], types: ['main_frame'] },
-);
-
-chrome.webNavigation.onBeforeNavigate.addListener((details) => {
-  if (details.frameId !== 0) return;
-  const record = monitoredTabs.get(details.tabId);
-  if (!record) return;
-
-  // Bắt đầu tải trang mới (hoặc reload) => reset lỗi cũ
-  record.status = 'loading';
-  record.httpStatus = null;
-  record.errorText = null;
-  notifyTabRecord(record);
-});
-
-chrome.webNavigation.onErrorOccurred.addListener((details) => {
-  if (details.frameId !== 0) return;
-
-  // ERR_ABORTED hay xảy ra khi trang redirect hợp lệ, chỉ ghi nhận các lỗi mạng thật
-  if (details.error !== 'net::ERR_ABORTED') {
-    const probe = activeTabProbes.get(details.tabId);
-    if (probe && !probe.navError) {
-      probe.navError = details.error || 'Lỗi kết nối mạng';
-      probe.onNavError?.();
-    }
-  }
-
-  const record = monitoredTabs.get(details.tabId);
-  if (!record) return;
-
-  if (details.error === 'net::ERR_ABORTED') return;
-
-  record.errorText = details.error || 'Lỗi kết nối mạng';
-  record.status = 'complete';
-  notifyTabRecord(record);
-});
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const probe = activeTabProbes.get(tabId);
-  if (probe && changeInfo.status === 'complete') {
-    probe.onComplete?.(tab);
-  }
-
-  const record = monitoredTabs.get(tabId);
-  if (!record) return;
-
-  let changed = false;
-
-  if (typeof changeInfo.status === 'string') {
-    record.status = changeInfo.status;
-    changed = true;
-  }
-  if (typeof changeInfo.title === 'string') {
-    record.title = changeInfo.title;
-    changed = true;
-  } else if (tab?.title && tab.title !== record.title) {
-    record.title = tab.title;
-    changed = true;
-  }
-  if (typeof changeInfo.favIconUrl === 'string') {
-    record.favIconUrl = changeInfo.favIconUrl;
-    changed = true;
-  } else if (tab?.favIconUrl && !record.favIconUrl) {
-    record.favIconUrl = tab.favIconUrl;
-    changed = true;
-  }
-  if (typeof tab?.url === 'string' && tab.url) {
-    if (record.finalUrl !== tab.url) {
-      record.finalUrl = tab.url;
+    if (typeof changeInfo.status === 'string') {
+      record.status = changeInfo.status;
       changed = true;
     }
-    if (isBrowserErrorUrl(tab.url) && !record.errorText) {
-      record.errorText = 'Không thể tải trang';
+    if (typeof changeInfo.title === 'string') {
+      record.title = changeInfo.title;
+      changed = true;
+    } else if (tab?.title && tab.title !== record.title) {
+      record.title = tab.title;
       changed = true;
     }
-  }
-  if (typeof tab?.windowId === 'number') {
-    record.windowId = tab.windowId;
-  }
+    if (typeof changeInfo.favIconUrl === 'string') {
+      record.favIconUrl = changeInfo.favIconUrl;
+      changed = true;
+    } else if (tab?.favIconUrl && !record.favIconUrl) {
+      record.favIconUrl = tab.favIconUrl;
+      changed = true;
+    }
+    if (typeof tab?.url === 'string' && tab.url) {
+      if (record.finalUrl !== tab.url) {
+        record.finalUrl = tab.url;
+        changed = true;
+      }
+      if (isBrowserErrorUrl(tab.url) && !record.errorText) {
+        record.errorText = 'Không thể tải trang';
+        changed = true;
+      }
+    }
+    if (typeof tab?.windowId === 'number') {
+      record.windowId = tab.windowId;
+    }
 
-  if (changed) {
+    if (changed) {
+      notifyTabRecord(record);
+    }
+  });
+}
+
+if (chrome.tabs?.onRemoved?.addListener) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    const probe = activeTabProbes.get(tabId);
+    if (probe) {
+      probe.onRemoved?.();
+    }
+
+    if (subscriberTabIds.has(tabId)) {
+      subscriberTabIds.delete(tabId);
+    }
+
+    const record = monitoredTabs.get(tabId);
+    if (!record) return;
+
+    record.closed = true;
+    record.status = 'closed';
     notifyTabRecord(record);
-  }
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  const probe = activeTabProbes.get(tabId);
-  if (probe) {
-    probe.onRemoved?.();
-  }
-
-  if (subscriberTabIds.has(tabId)) {
-    subscriberTabIds.delete(tabId);
-  }
-
-  const record = monitoredTabs.get(tabId);
-  if (!record) return;
-
-  record.closed = true;
-  record.status = 'closed';
-  notifyTabRecord(record);
-});
+  });
+}
 
 // --- TAB GROUP & OPEN HANDLERS ---
 
 async function getExistingGroup(groupId) {
+  if (!chrome.tabGroups?.get) return null;
   if (typeof groupId !== 'number' || !Number.isInteger(groupId) || groupId < 0) {
     return null;
   }
@@ -346,7 +369,12 @@ async function handleOpenUrls(payload, sender) {
     }
   }
 
-  if (!useTabGroup || createdTabIds.length === 0) {
+  if (
+    !useTabGroup ||
+    !chrome.tabGroups ||
+    !chrome.tabs?.group ||
+    createdTabIds.length === 0
+  ) {
     return {
       ok: openedUrls.length > 0,
       openedUrls,
@@ -1136,12 +1164,17 @@ async function handleTabProbe(payload, sender) {
   let tabId = null;
 
   try {
-    const createProps = { url: rawUrl, active: false };
-    if (typeof sender?.tab?.windowId === 'number') {
-      createProps.windowId = sender.tab.windowId;
+    // Trên Mises/Kiwi Android truyền windowId vào tabs.create đôi khi bị lỗi => fallback không truyền windowId
+    let createdTab = null;
+    try {
+      const createProps = { url: rawUrl, active: false };
+      if (typeof sender?.tab?.windowId === 'number') {
+        createProps.windowId = sender.tab.windowId;
+      }
+      createdTab = await chrome.tabs.create(createProps);
+    } catch {
+      createdTab = await chrome.tabs.create({ url: rawUrl, active: false });
     }
-
-    const createdTab = await chrome.tabs.create(createProps);
     if (!createdTab || typeof createdTab.id !== 'number') {
       return {
         ok: false,
@@ -1159,12 +1192,14 @@ async function handleTabProbe(payload, sender) {
     return await new Promise((resolve) => {
       let settled = false;
       let settleTimer = null;
+      let pollTimer = null;
 
       const finish = async (result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutTimer);
         if (settleTimer) clearTimeout(settleTimer);
+        if (pollTimer) clearInterval(pollTimer);
         activeTabProbes.delete(tabId);
         try {
           await chrome.tabs.remove(tabId);
@@ -1374,6 +1409,19 @@ async function handleTabProbe(payload, sender) {
           });
         },
       });
+
+      // Fallback polling 900ms cho Mises/Kiwi Android trong trường hợp tabs.onUpdated không bắn trên tab nền
+      pollTimer = setInterval(async () => {
+        if (settled) return;
+        try {
+          const live = await chrome.tabs.get(tabId);
+          if (live && (live.status === 'complete' || isBrowserErrorUrl(live.url))) {
+            void evaluateLoadedTab(live);
+          }
+        } catch {
+          // Tab đã đóng
+        }
+      }, 900);
     });
   } catch (error) {
     if (typeof tabId === 'number') {
@@ -1410,8 +1458,24 @@ async function handleCancelTabProbes() {
   return { ok: true };
 }
 
+function getSupportedCapabilities() {
+  const caps = ['tabs', 'openOrFocus', 'deepProbe', 'tabProbe'];
+  if (chrome.tabGroups?.get) caps.push('tabGroups');
+  if (chrome.tabs?.captureVisibleTab) caps.push('tabMonitor');
+  return caps;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') {
+    return false;
+  }
+
+  if (message.type === 'MANAGETAB_BG_PING') {
+    sendResponse({
+      ok: true,
+      version: chrome.runtime.getManifest?.().version || '1.4.1',
+      capabilities: getSupportedCapabilities(),
+    });
     return false;
   }
 

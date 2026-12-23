@@ -49,7 +49,7 @@ export interface AuditLinkItem {
   android: DeviceCheckResult;
 }
 
-export type ProbeConcurrency = 4 | 6 | 8 | 10;
+export type ProbeConcurrency = 2 | 4 | 6 | 8;
 export type ProbeTimeoutSec = 8 | 10 | 15 | 30;
 
 export interface LinkCheckerDraft {
