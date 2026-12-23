@@ -42,12 +42,12 @@ export const TOOLS: ToolConfig[] = [
   {
     id: 'link-checker',
     name: 'Link Checker',
-    shortName: 'Auto-Probe',
+    shortName: 'Duyệt lưới Iframe',
     icon: Activity,
     route: '/link-checker',
     component: LinkChecker,
     description:
-      'Quét sống/chết song song hàng trăm link trực tiếp trên PC (LAN), iPhone (VPN) và Android (VPN), đối chiếu chênh lệch và xuất báo cáo Excel.',
+      'Xem trực tiếp nhiều giao diện web cùng lúc trên lưới Iframe tùy chỉnh để tự chấm OK/Lỗi cho PC, iPhone, Android và xuất báo cáo Excel.',
     badge: 'Mới',
   },
 ];

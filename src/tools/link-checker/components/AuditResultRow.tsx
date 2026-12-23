@@ -1,12 +1,8 @@
 import { memo, type MouseEvent } from 'react';
 import {
-  AlertTriangle,
   Check,
-  Clock,
   ExternalLink,
-  Loader2,
   Monitor,
-  RotateCw,
   Smartphone,
   TabletSmartphone,
   X,
@@ -14,8 +10,8 @@ import {
 import { Button } from '../../../components/ui';
 import {
   hasDeviceMismatch,
-  isFailStatus,
   type AuditLinkItem,
+  type CheckStatus,
   type DeviceCheckResult,
   type DeviceSlot,
 } from '../types';
@@ -24,17 +20,11 @@ interface AuditResultRowProps {
   index: number;
   item: AuditLinkItem;
   activeSlot: DeviceSlot;
-  isProbingAll: boolean;
   canSmartFocusTab: boolean;
   onOpenOrFocusUrl: (url: string) => void;
-  onManualMark: (url: string, slot: DeviceSlot, status: 'ok' | 'error') => void;
-  onReprobeSingle: (url: string, slot: DeviceSlot) => void;
+  onSetStatus: (url: string, slot: DeviceSlot, status: CheckStatus) => void;
 }
 
-/**
- * Tạo tên target ổn định theo URL để khi không có Extension (Mobile / trình duyệt thường),
- * bấm lại cùng 1 link đã mở từ ManageTab sẽ ưu tiên tái sử dụng tab đó thay vì mở trùng.
- */
 function getStableTargetName(url: string): string {
   let hash = 0;
   for (let i = 0; i < url.length; i += 1) {
@@ -54,44 +44,20 @@ function StatusBadge({
   isActiveSlot: boolean;
   icon: typeof Monitor;
 }) {
-  const { status, httpStatus, latencyMs, manual } = result;
+  const { status } = result;
 
   let tone =
     'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400';
-  let text = 'Chưa quét';
+  let text = 'Chưa duyệt';
 
-  if (status === 'checking') {
-    tone =
-      'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-950/40 dark:text-sky-300';
-    text = 'Đang quét...';
-  } else if (status === 'ok') {
+  if (status === 'ok') {
     tone =
       'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-300';
-    text = manual
-      ? 'OK (Tay)'
-      : httpStatus
-        ? `OK · ${httpStatus}${latencyMs !== null ? ` · ${latencyMs}ms` : ''}`
-        : 'OK';
-  } else if (status === 'reachable') {
-    tone =
-      'border-sky-300 bg-sky-50/90 text-sky-800 dark:border-sky-500/40 dark:bg-sky-950/40 dark:text-sky-200';
-    text = latencyMs !== null ? `Có tín hiệu · ${latencyMs}ms` : 'Có tín hiệu';
-  } else if (status === 'timeout') {
-    tone =
-      'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300';
-    text = 'Timeout';
+    text = 'OK';
   } else if (status === 'error') {
     tone =
       'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-300';
-    text = manual
-      ? 'Lỗi (Tay)'
-      : httpStatus && httpStatus >= 400
-        ? `HTTP ${httpStatus}`
-        : 'Lỗi kết nối';
-  } else if (status === 'mixed_content') {
-    tone =
-      'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200';
-    text = 'HTTP (Mở tay)';
+    text = 'Lỗi';
   }
 
   return (
@@ -103,13 +69,6 @@ function StatusBadge({
     >
       <Icon className="h-3 w-3 shrink-0 opacity-80" />
       <span className="shrink-0 opacity-75">{label}:</span>
-      {status === 'checking' && (
-        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-      )}
-      {status === 'timeout' && <Clock className="h-3 w-3 shrink-0" />}
-      {status === 'mixed_content' && (
-        <AlertTriangle className="h-3 w-3 shrink-0" />
-      )}
       <span className="truncate font-mono">{text}</span>
     </div>
   );
@@ -119,19 +78,16 @@ export const AuditResultRow = memo(function AuditResultRow({
   index,
   item,
   activeSlot,
-  isProbingAll,
   canSmartFocusTab,
   onOpenOrFocusUrl,
-  onManualMark,
-  onReprobeSingle,
+  onSetStatus,
 }: AuditResultRowProps) {
   const activeResult = item[activeSlot];
   const isMismatch = hasDeviceMismatch(item);
-  const isActiveFail = isFailStatus(activeResult.status);
+  const isActiveFail = activeResult.status === 'error';
   const fallbackTarget = getStableTargetName(item.url);
 
   const handleLinkClick = (event: MouseEvent<HTMLAnchorElement>) => {
-    // Giữ nguyên hành vi chuẩn khi người dùng Ctrl+Click / Cmd+Click / Shift+Click
     if (
       !canSmartFocusTab ||
       event.metaKey ||
@@ -170,7 +126,7 @@ export const AuditResultRow = memo(function AuditResultRow({
               title={
                 canSmartFocusTab
                   ? 'Chuyển sang tab đang mở (hoặc mở tab mới nếu chưa có)'
-                  : 'Mở link (tái sử dụng tab đã mở từ ManageTab nếu còn mở)'
+                  : 'Mở link trong tab mới'
               }
               className="group inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold text-slate-900 hover:text-indigo-600 dark:text-white dark:hover:text-indigo-400"
             >
@@ -210,14 +166,14 @@ export const AuditResultRow = memo(function AuditResultRow({
             />
           </div>
 
-          {activeResult.detail && isFailStatus(activeResult.status) && (
+          {activeResult.detail && isActiveFail && (
             <p className="mt-1.5 text-[11px] text-rose-600 dark:text-rose-300">
               {activeResult.detail}
             </p>
           )}
         </div>
 
-        {/* Nút thao tác nhanh cho thiết bị đang chọn (touch targets >= 40px) */}
+        {/* Nút thao tác nhanh cho thiết bị đang chọn */}
         <div className="flex shrink-0 items-center gap-1.5 border-t border-slate-100 pt-2 sm:border-t-0 sm:pt-0 dark:border-slate-800">
           <a
             href={item.url}
@@ -226,7 +182,7 @@ export const AuditResultRow = memo(function AuditResultRow({
             title={
               canSmartFocusTab
                 ? 'Chuyển sang tab đang mở (hoặc mở tab mới nếu chưa có)'
-                : 'Mở link để kiểm tra bằng mắt'
+                : 'Mở link để xem trực tiếp'
             }
             className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 active:scale-95 sm:flex-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
@@ -237,8 +193,18 @@ export const AuditResultRow = memo(function AuditResultRow({
           <Button
             variant={activeResult.status === 'ok' ? 'success' : 'softSuccess'}
             size="sm"
-            onClick={() => onManualMark(item.url, activeSlot, 'ok')}
-            title="Đánh dấu Vào được (OK)"
+            onClick={() =>
+              onSetStatus(
+                item.url,
+                activeSlot,
+                activeResult.status === 'ok' ? 'idle' : 'ok',
+              )
+            }
+            title={
+              activeResult.status === 'ok'
+                ? 'Bấm lại để bỏ đánh dấu OK'
+                : 'Đánh dấu Vào được (OK)'
+            }
             aria-label={`Đánh dấu vào được cho ${item.hostname}`}
             className="flex-1 sm:flex-none"
           >
@@ -247,35 +213,26 @@ export const AuditResultRow = memo(function AuditResultRow({
           </Button>
 
           <Button
-            variant={
-              activeResult.status === 'error' && activeResult.manual
-                ? 'danger'
-                : 'softDanger'
-            }
+            variant={activeResult.status === 'error' ? 'danger' : 'softDanger'}
             size="sm"
-            onClick={() => onManualMark(item.url, activeSlot, 'error')}
-            title="Đánh dấu Lỗi (Không vào được)"
+            onClick={() =>
+              onSetStatus(
+                item.url,
+                activeSlot,
+                activeResult.status === 'error' ? 'idle' : 'error',
+              )
+            }
+            title={
+              activeResult.status === 'error'
+                ? 'Bấm lại để bỏ đánh dấu Lỗi'
+                : 'Đánh dấu Lỗi (Không vào được)'
+            }
             aria-label={`Đánh dấu lỗi cho ${item.hostname}`}
             className="flex-1 sm:flex-none"
           >
             <X className="h-3.5 w-3.5 stroke-[2.5]" />
             <span>Lỗi</span>
           </Button>
-
-          <button
-            type="button"
-            disabled={isProbingAll || activeResult.status === 'checking'}
-            onClick={() => onReprobeSingle(item.url, activeSlot)}
-            title="Quét lại link này"
-            aria-label={`Quét lại ${item.hostname}`}
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 active:scale-95 disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-          >
-            <RotateCw
-              className={`h-3.5 w-3.5 ${
-                activeResult.status === 'checking' ? 'animate-spin' : ''
-              }`}
-            />
-          </button>
         </div>
       </div>
     </li>

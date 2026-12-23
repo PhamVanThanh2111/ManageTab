@@ -7,7 +7,6 @@ import {
   type ChangeEvent,
 } from 'react';
 import {
-  Activity,
   AlertTriangle,
   Check,
   CheckCircle2,
@@ -16,14 +15,12 @@ import {
   Eye,
   FileJson,
   FileSpreadsheet,
-  Info,
+  Grid2x2,
   Monitor,
-  Play,
   RotateCcw,
   Search,
   Smartphone,
   Sparkles,
-  Square,
   TabletSmartphone,
   Trash2,
   Upload,
@@ -35,7 +32,6 @@ import {
   uiAlert,
   uiFilterPill,
   uiInput,
-  uiOptionChip,
   uiSurface,
 } from '../../components/ui';
 import { detectDevice, type DevicePlatform } from '../../utils/device';
@@ -49,16 +45,14 @@ import {
   createEmptyDeviceResult,
   DEVICE_SLOT_LABELS,
   hasDeviceMismatch,
-  isFailStatus,
+  normalizeDeviceResult,
   type AuditLinkItem,
+  type CheckStatus,
   type DeviceCheckResult,
   type DeviceSlot,
   type LinkCheckerDraft,
-  type ProbeConcurrency,
-  type ProbeTimeoutSec,
   type StoredDeviceResults,
 } from './types';
-import { probeSingleUrl, runConcurrentProbePool } from './utils/probeEngine';
 import {
   exportAuditCsv,
   exportAuditJson,
@@ -67,9 +61,6 @@ import {
 
 const DRAFT_STORAGE_KEY = 'tool:link-checker:draft';
 const PAGE_STEP = 50;
-
-const CONCURRENCY_OPTIONS: ProbeConcurrency[] = [2, 4, 6, 8];
-const TIMEOUT_OPTIONS: ProbeTimeoutSec[] = [8, 10, 15, 30];
 
 const SAMPLE_URLS = [
   'https://www.baidu.com',
@@ -80,7 +71,7 @@ const SAMPLE_URLS = [
   'https://tenmienkhongtontai123456.cn',
 ].join('\n');
 
-type ResultFilter = 'all' | 'idle' | 'ok' | 'reachable' | 'fail' | 'mismatch';
+type ResultFilter = 'all' | 'idle' | 'ok' | 'error' | 'mismatch';
 
 function detectDefaultSlot(platform: DevicePlatform): DeviceSlot {
   if (platform === 'ios') return 'ios';
@@ -88,12 +79,9 @@ function detectDefaultSlot(platform: DevicePlatform): DeviceSlot {
   return 'pc';
 }
 
-function loadInitialDraft(isMobile: boolean): LinkCheckerDraft {
+function loadInitialDraft(): LinkCheckerDraft {
   const fallback: LinkCheckerDraft = {
     rawInput: '',
-    // Trên điện thoại qua VPN nên mặc định 4 luồng để tránh nghẽn tunnel gây timeout oan
-    concurrency: isMobile ? 4 : 8,
-    timeoutSec: 15,
     resultsByUrl: {},
   };
 
@@ -106,20 +94,6 @@ function loadInitialDraft(isMobile: boolean): LinkCheckerDraft {
   return {
     rawInput:
       typeof saved.rawInput === 'string' ? saved.rawInput : fallback.rawInput,
-    concurrency:
-      saved.concurrency === 2 ||
-      saved.concurrency === 4 ||
-      saved.concurrency === 6 ||
-      saved.concurrency === 8
-        ? saved.concurrency
-        : fallback.concurrency,
-    timeoutSec:
-      saved.timeoutSec === 8 ||
-      saved.timeoutSec === 10 ||
-      saved.timeoutSec === 15 ||
-      saved.timeoutSec === 30
-        ? saved.timeoutSec
-        : fallback.timeoutSec,
     resultsByUrl:
       saved.resultsByUrl && typeof saved.resultsByUrl === 'object'
         ? saved.resultsByUrl
@@ -129,10 +103,7 @@ function loadInitialDraft(isMobile: boolean): LinkCheckerDraft {
 
 export function LinkChecker() {
   const device = useMemo(() => detectDevice(), []);
-  const initialDraft = useMemo(
-    () => loadInitialDraft(device.isMobile),
-    [device.isMobile],
-  );
+  const initialDraft = useMemo(() => loadInitialDraft(), []);
   const extension = useExtensionBridge();
 
   // Tự nhận diện đúng cột thiết bị theo máy đang mở (PC / iPhone / Android)
@@ -140,16 +111,6 @@ export function LinkChecker() {
     detectDefaultSlot(device.platform),
   );
   const [rawInput, setRawInput] = useState<string>(initialDraft.rawInput);
-  const [concurrency, setConcurrency] = useState<ProbeConcurrency>(
-    initialDraft.concurrency,
-  );
-  const [timeoutSec, setTimeoutSec] = useState<ProbeTimeoutSec>(
-    initialDraft.timeoutSec,
-  );
-  // Trên Desktop: mặc định Mở tab thật; trên Android (Mises/Kiwi): mặc định Fetch nhanh (ổn định hơn trên di động, vẫn cho chuyển sang Mở tab thật)
-  const [extensionProbeMode, setExtensionProbeMode] = useState<'tab' | 'fetch'>(
-    () => (device.isMobile ? 'fetch' : 'tab'),
-  );
   const [resultsByUrl, setResultsByUrl] = useState<
     Record<string, StoredDeviceResults>
   >(initialDraft.resultsByUrl);
@@ -158,21 +119,14 @@ export function LinkChecker() {
   const [searchQuery, setSearchQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(PAGE_STEP);
 
-  const [isProbing, setIsProbing] = useState(false);
-  const [probePhase, setProbePhase] = useState<'main' | 'retry'>('main');
-  const [probeProgress, setProbeProgress] = useState<{
-    completed: number;
-    total: number;
-    startedAt: number;
-  } | null>(null);
-  const [showRapidReview, setShowRapidReview] = useState(false);
+  // Danh sách truyền vào modal Duyệt lưới Iframe (có thể là link chưa duyệt, toàn bộ, hoặc nhóm đang lọc)
+  const [reviewItems, setReviewItems] = useState<AuditLinkItem[] | null>(null);
   const [copiedFailed, setCopiedFailed] = useState(false);
   const [bannerMessage, setBannerMessage] = useState<{
     tone: 'success' | 'info' | 'error';
     text: string;
   } | null>(null);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Luôn loại trùng lặp để mỗi URL có 1 bản ghi kết quả duy nhất
@@ -184,93 +138,100 @@ export function LinkChecker() {
       return {
         url: item.url,
         hostname: item.hostname,
-        pc: saved?.pc ?? createEmptyDeviceResult(),
-        // Tương thích ngược key `mobile` cũ từ localStorage nếu có
-        ios: saved?.ios ?? saved?.mobile ?? createEmptyDeviceResult(),
-        android: saved?.android ?? createEmptyDeviceResult(),
+        pc: saved?.pc ? normalizeDeviceResult(saved.pc) : createEmptyDeviceResult(),
+        ios:
+          saved?.ios || saved?.mobile
+            ? normalizeDeviceResult(saved.ios ?? saved.mobile)
+            : createEmptyDeviceResult(),
+        android: saved?.android
+          ? normalizeDeviceResult(saved.android)
+          : createEmptyDeviceResult(),
       };
     });
   }, [parsed.validItems, resultsByUrl]);
 
-  // Tự động lưu nháp & kết quả vào localStorage (debounce 400ms để không lag khi quét 700 link)
+  // Tự động lưu nháp & kết quả vào localStorage
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const cleanResults: Record<string, StoredDeviceResults> = {};
       for (const item of parsed.validItems) {
         const entry = resultsByUrl[item.url];
         if (!entry) continue;
-        const pc =
-          entry.pc && entry.pc.status !== 'checking' ? entry.pc : undefined;
+        const pc = entry.pc ? normalizeDeviceResult(entry.pc) : undefined;
         const iosSource = entry.ios ?? entry.mobile;
-        const ios =
-          iosSource && iosSource.status !== 'checking' ? iosSource : undefined;
-        const android =
-          entry.android && entry.android.status !== 'checking'
-            ? entry.android
-            : undefined;
-        if (pc || ios || android) {
-          cleanResults[item.url] = { pc, ios, android };
+        const ios = iosSource ? normalizeDeviceResult(iosSource) : undefined;
+        const android = entry.android
+          ? normalizeDeviceResult(entry.android)
+          : undefined;
+
+        const hasData =
+          pc?.status !== 'idle' ||
+          ios?.status !== 'idle' ||
+          android?.status !== 'idle';
+        if (hasData) {
+          cleanResults[item.url] = {
+            pc: pc && pc.status !== 'idle' ? pc : undefined,
+            ios: ios && ios.status !== 'idle' ? ios : undefined,
+            android: android && android.status !== 'idle' ? android : undefined,
+          };
         }
       }
 
-      const draft: LinkCheckerDraft = {
+      writeStorage<LinkCheckerDraft>(DRAFT_STORAGE_KEY, {
         rawInput,
-        concurrency,
-        timeoutSec,
         resultsByUrl: cleanResults,
-      };
-      writeStorage(DRAFT_STORAGE_KEY, draft);
-    }, 400);
+      });
+    }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [concurrency, parsed.validItems, rawInput, resultsByUrl, timeoutSec]);
-
-  useEffect(() => {
-    return () => {
-      abortControllerRef.current?.abort();
-    };
-  }, []);
+  }, [parsed.validItems, rawInput, resultsByUrl]);
 
   const stats = useMemo(() => {
     let idle = 0;
     let ok = 0;
-    let reachable = 0;
-    let fail = 0;
+    let error = 0;
     let mismatch = 0;
 
     for (const item of auditItems) {
-      const cur = item[activeSlot];
-      if (cur.status === 'ok') ok += 1;
-      else if (cur.status === 'reachable') reachable += 1;
-      else if (isFailStatus(cur.status)) fail += 1;
-      else if (cur.status === 'idle') idle += 1;
+      const st = item[activeSlot].status;
+      if (st === 'ok') ok += 1;
+      else if (st === 'error') error += 1;
+      else idle += 1;
 
       if (hasDeviceMismatch(item)) {
         mismatch += 1;
       }
     }
 
+    const done = ok + error;
+    const progressPercent =
+      auditItems.length > 0 ? Math.round((done / auditItems.length) * 100) : 0;
+
     return {
       total: auditItems.length,
       idle,
       ok,
-      reachable,
-      pass: ok + reachable,
-      fail,
+      error,
+      done,
       mismatch,
+      progressPercent,
     };
   }, [activeSlot, auditItems]);
+
+  const uncheckedItems = useMemo(
+    () => auditItems.filter((item) => item[activeSlot].status === 'idle'),
+    [activeSlot, auditItems],
+  );
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return auditItems.filter((item) => {
       if (q && !item.url.toLowerCase().includes(q)) return false;
 
-      const cur = item[activeSlot];
-      if (filter === 'idle') return cur.status === 'idle';
-      if (filter === 'ok') return cur.status === 'ok';
-      if (filter === 'reachable') return cur.status === 'reachable';
-      if (filter === 'fail') return isFailStatus(cur.status);
+      const st = item[activeSlot].status;
+      if (filter === 'idle') return st === 'idle';
+      if (filter === 'ok') return st === 'ok';
+      if (filter === 'error') return st === 'error';
       if (filter === 'mismatch') return hasDeviceMismatch(item);
       return true;
     });
@@ -298,189 +259,41 @@ export function LinkChecker() {
     [],
   );
 
-  const runProbeForUrls = useCallback(
-    async (targetUrls: string[], slot: DeviceSlot) => {
-      if (targetUrls.length === 0) return;
-
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
-      setIsProbing(true);
-      setProbePhase('main');
-      setBannerMessage(null);
-      const startedAt = Date.now();
-      setProbeProgress({ completed: 0, total: targetUrls.length, startedAt });
-
-      try {
-        const useTabProbe =
-          extension.status.supportsTabProbe && extensionProbeMode === 'tab';
-        const activeProbeFn = useTabProbe
-          ? extension.tabProbeUrl
-          : extension.status.supportsDeepProbe
-            ? extension.deepProbeUrl
-            : undefined;
-        // Giới hạn tối đa 4 tab thật chạy song song để trình duyệt mượt, không giật RAM
-        const effectiveConcurrency = useTabProbe
-          ? Math.min(concurrency, 4)
-          : concurrency;
-
-        const res = await runConcurrentProbePool({
-          urls: targetUrls,
-          concurrency: effectiveConcurrency,
-          timeoutMs: timeoutSec * 1000,
-          signal: controller.signal,
-          deepProbe: activeProbeFn,
-          // Khi chạy trên trình duyệt không Extension (Mobile VPN), tự xác minh lại các link Timeout ở 2 luồng
-          retryTimeoutsCalmly: !activeProbeFn,
-          onPhaseChange: (phase, retryTotal) => {
-            setProbePhase(phase);
-            if (phase === 'retry' && typeof retryTotal === 'number') {
-              setProbeProgress({
-                completed: 0,
-                total: retryTotal,
-                startedAt: Date.now(),
-              });
-            }
-          },
-          onStartUrl: (url) => {
-            setSingleResult(url, slot, {
-              status: 'checking',
-              httpStatus: null,
-              latencyMs: null,
-              detail: useTabProbe ? 'Đang mở tab thật kiểm tra...' : 'Đang kiểm tra...',
-              manual: false,
-              checkedAt: null,
-            });
-          },
-          onResultUrl: (url, result, completed, total) => {
-            setSingleResult(url, slot, result);
-            setProbeProgress({ completed, total, startedAt });
-          },
-        });
-
-        const slotLabel = DEVICE_SLOT_LABELS[slot].full;
-        const modeLabel = useTabProbe
-          ? 'Kiểm tra bằng Tab thật'
-          : extension.status.supportsDeepProbe
-            ? 'Deep Probe (Fetch)'
-            : 'Auto-Probe Mobile';
-        if (res.aborted) {
-          setBannerMessage({
-            tone: 'info',
-            text: `Đã dừng quét trên ${slotLabel} (${res.completed}/${targetUrls.length} link đã lưu kết quả).`,
-          });
-        } else {
-          const retryNote =
-            res.retriedCount > 0
-              ? ` (đã tự xác minh lại ${res.retriedCount} link Timeout ở 2 luồng)`
-              : '';
-          setBannerMessage({
-            tone: 'success',
-            text: `Đã hoàn tất ${modeLabel} cho ${res.completed} link trên cột ${slotLabel}${retryNote}.`,
-          });
-        }
-      } finally {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
-        }
-        setIsProbing(false);
-        setProbePhase('main');
-        setProbeProgress(null);
-      }
-    },
-    [concurrency, extension, extensionProbeMode, setSingleResult, timeoutSec],
-  );
-
-  const handleStopProbe = useCallback(() => {
-    abortControllerRef.current?.abort();
-    if (extension.status.supportsTabProbe) {
-      void extension.cancelTabProbes();
-    }
-  }, [extension]);
-
-  const handleStartProbeUnchecked = useCallback(() => {
-    const unchecked = auditItems
-      .filter((item) => item[activeSlot].status === 'idle')
-      .map((item) => item.url);
-
-    const targets =
-      unchecked.length > 0 ? unchecked : auditItems.map((item) => item.url);
-    void runProbeForUrls(targets, activeSlot);
-  }, [activeSlot, auditItems, runProbeForUrls]);
-
-  const handleRetryFailed = useCallback(() => {
-    const failedUrls = auditItems
-      .filter((item) => isFailStatus(item[activeSlot].status))
-      .map((item) => item.url);
-    void runProbeForUrls(failedUrls, activeSlot);
-  }, [activeSlot, auditItems, runProbeForUrls]);
-
   const handleOpenOrFocusUrl = useCallback(
     async (url: string) => {
       if (extension.status.supportsOpenOrFocus) {
         const res = await extension.openOrFocusUrl(url);
         if (res.ok) return;
       }
-      // Fallback an toàn nếu Extension chưa sẵn sàng
       window.open(url, '_blank');
     },
     [extension],
   );
 
-  const handleManualMark = useCallback(
+  const handleSetStatus = useCallback(
     (
       url: string,
       slot: DeviceSlot,
-      status: 'ok' | 'error',
+      status: CheckStatus,
       customDetail?: string,
     ) => {
+      if (status === 'idle') {
+        setSingleResult(url, slot, createEmptyDeviceResult());
+        return;
+      }
+
       setSingleResult(url, slot, {
         status,
-        latencyMs: null,
         detail:
           customDetail ||
-          (status === 'ok'
-            ? 'Đã xác nhận vào được (thủ công)'
-            : 'Đã đánh dấu lỗi (thủ công)'),
-        manual: true,
+          (status === 'ok' ? 'Vào được' : 'Không vào được'),
         checkedAt: Date.now(),
       });
     },
     [setSingleResult],
   );
 
-  const handleReprobeSingle = useCallback(
-    async (url: string, slot: DeviceSlot) => {
-      const useTabProbe =
-        extension.status.supportsTabProbe && extensionProbeMode === 'tab';
-      const activeProbeFn = useTabProbe
-        ? extension.tabProbeUrl
-        : extension.status.supportsDeepProbe
-          ? extension.deepProbeUrl
-          : undefined;
-
-      setSingleResult(url, slot, {
-        status: 'checking',
-        httpStatus: null,
-        latencyMs: null,
-        detail: useTabProbe ? 'Đang mở tab thật kiểm tra...' : 'Đang kiểm tra...',
-        manual: false,
-        checkedAt: null,
-      });
-      const res = await probeSingleUrl(
-        url,
-        timeoutSec * 1000,
-        undefined,
-        activeProbeFn,
-      );
-      setSingleResult(url, slot, res);
-    },
-    [extension, extensionProbeMode, setSingleResult, timeoutSec],
-  );
-
   const handleResetActiveSlot = useCallback(() => {
-    handleStopProbe();
     setResultsByUrl((prev) => {
       const next: Record<string, StoredDeviceResults> = {};
       for (const [url, entry] of Object.entries(prev)) {
@@ -497,18 +310,17 @@ export function LinkChecker() {
       tone: 'info',
       text: `Đã xóa kết quả của cột ${DEVICE_SLOT_LABELS[activeSlot].full}.`,
     });
-  }, [activeSlot, handleStopProbe]);
+  }, [activeSlot]);
 
   const handleClearAll = useCallback(() => {
-    handleStopProbe();
     setRawInput('');
     setResultsByUrl({});
     setBannerMessage(null);
-  }, [handleStopProbe]);
+  }, []);
 
   const handleCopyFailedUrls = useCallback(async () => {
     const failed = auditItems
-      .filter((item) => isFailStatus(item[activeSlot].status))
+      .filter((item) => item[activeSlot].status === 'error')
       .map((item) => item.url);
     if (failed.length === 0) return;
 
@@ -556,9 +368,6 @@ export function LinkChecker() {
   );
 
   const visibleItems = filteredItems.slice(0, visibleCount);
-  const progressPercent = probeProgress
-    ? Math.round((probeProgress.completed / Math.max(1, probeProgress.total)) * 100)
-    : 0;
   const activeSlotLabel = DEVICE_SLOT_LABELS[activeSlot];
 
   const slotButtons: {
@@ -573,7 +382,7 @@ export function LinkChecker() {
 
   return (
     <div className="space-y-4 sm:space-y-5">
-      {/* 1. Thanh chọn thiết bị đang ghi kết quả (PC / iPhone / Android) */}
+      {/* 1. Chọn thiết bị đang ghi kết quả (PC / iPhone / Android) */}
       <section
         aria-label="Chọn thiết bị kiểm tra"
         className={cn(uiSurface.accentCard, 'p-4')}
@@ -582,15 +391,14 @@ export function LinkChecker() {
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold text-slate-900 sm:text-base dark:text-white">
-                Cột thiết bị đang ghi kết quả
+                Cột thiết bị đang chấm kết quả
               </h2>
               <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
                 Thiết bị hiện tại: {device.label}
               </span>
             </div>
             <p className="mt-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Auto-Probe gửi yêu cầu trực tiếp từ trình duyệt máy này (đi qua đúng đường mạng{' '}
-              <strong>PC LAN</strong>, <strong>iPhone VPN</strong> hoặc <strong>Android VPN</strong>).
+              Xem trực tiếp giao diện từng web qua lưới Iframe trên đúng thiết bị đang cầm và tự chấm <strong>OK / Lỗi</strong> chính xác 100%.
             </p>
           </div>
 
@@ -608,9 +416,8 @@ export function LinkChecker() {
                   type="button"
                   role="radio"
                   aria-checked={isSelected}
-                  disabled={isProbing}
                   onClick={() => setActiveSlot(btn.id)}
-                  className={`inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition disabled:opacity-50 sm:px-3 ${
+                  className={`inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition sm:px-3 ${
                     isSelected
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
@@ -625,7 +432,7 @@ export function LinkChecker() {
         </div>
       </section>
 
-      {/* 2. Khung nhập danh sách 600–700 URL + Nhập/Xuất đồng bộ đa thiết bị */}
+      {/* 2. Nhập danh sách link + Đồng bộ đa thiết bị & Xuất Excel */}
       <section
         aria-label="Nhập danh sách link cần kiểm tra"
         className={cn(uiSurface.card, 'p-4 sm:p-5')}
@@ -662,13 +469,16 @@ export function LinkChecker() {
           onChange={(e) => setRawInput(e.target.value)}
           rows={5}
           spellCheck={false}
-          disabled={isProbing}
-          placeholder={`Dán danh sách link cần kiểm tra (mỗi dòng 1 link)...\nhttps://www.baidu.com\nhttps://example.cn`}
+          placeholder={`Dán danh sách link cần kiểm tra (mỗi dòng 1 link)...\n636963.com (http://636963.com/)\nhttps://182.16.1.59:6719`}
           className={cn(uiInput.textarea, 'mt-3')}
         />
 
-        {/* Thanh đồng bộ thiết bị & Xuất báo cáo Excel */}
-        <div className={cn('mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5', uiSurface.divider)}>
+        <div
+          className={cn(
+            'mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5',
+            uiSurface.divider,
+          )}
+        >
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="success"
@@ -693,7 +503,6 @@ export function LinkChecker() {
             <Button
               variant="softPrimary"
               size="md"
-              disabled={isProbing}
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload className="h-3.5 w-3.5" />
@@ -715,7 +524,7 @@ export function LinkChecker() {
             <Button
               variant="secondary"
               size="md"
-              disabled={stats.fail === 0}
+              disabled={stats.error === 0}
               onClick={() => {
                 void handleCopyFailedUrls();
               }}
@@ -724,13 +533,13 @@ export function LinkChecker() {
                 <>
                   <Check className="h-3.5 w-3.5 text-emerald-500" />
                   <span className="text-emerald-600 dark:text-emerald-400">
-                    Đã sao chép {stats.fail} link lỗi!
+                    Đã sao chép {stats.error} link lỗi!
                   </span>
                 </>
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" />
-                  <span>Copy link lỗi ({stats.fail})</span>
+                  <span>Copy link lỗi ({stats.error})</span>
                 </>
               )}
             </Button>
@@ -738,7 +547,7 @@ export function LinkChecker() {
             <Button
               variant="softDanger"
               size="md"
-              disabled={auditItems.length === 0 || isProbing}
+              disabled={auditItems.length === 0}
               onClick={handleClearAll}
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -748,47 +557,22 @@ export function LinkChecker() {
         </div>
       </section>
 
-      {/* 3. Bảng điều khiển Auto-Probe */}
+      {/* 3. Trung tâm Duyệt lưới Iframe (Chức năng chính) */}
       <section
-        aria-label="Điều khiển Auto-Probe"
+        aria-label="Duyệt lưới Iframe"
         className={cn(uiSurface.card, 'p-4 sm:p-5')}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
-              <Activity className="h-5 w-5" />
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
+              <Grid2x2 className="h-5 w-5" />
             </span>
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                  Auto-Probe ({activeSlotLabel.full})
-                </h2>
-                {extension.status.supportsTabProbe ? (
-                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
-                    {extensionProbeMode === 'tab'
-                      ? 'Tab thật · Chính xác 100%'
-                      : 'Deep Probe · Fetch nhanh'}
-                  </span>
-                ) : extension.status.supportsDeepProbe ? (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-                    Reload Extension (v1.4.0) để bật kiểm tra bằng Tab thật
-                  </span>
-                ) : extension.status.connected ? (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-                    Cần Reload Extension (v1.4.0) để bật Tab thật
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-500/20 dark:text-sky-300">
-                    Network Probe (no-cors)
-                  </span>
-                )}
-              </div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Duyệt lưới Iframe ({activeSlotLabel.full})
+              </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {extension.status.supportsTabProbe && extensionProbeMode === 'tab'
-                  ? 'Extension mở tab thật ở chế độ nền, bắt đúng lỗi trình duyệt (ERR_CONNECTION_CLOSED, HTTP 403/502, trang trắng) rồi tự đóng tab.'
-                  : extension.status.supportsDeepProbe
-                    ? 'Extension tự đọc mã HTTP (200 / 403 / 404 / 502...), tiêu đề trang và lọc trang trắng / trang bị chặn.'
-                    : 'Kiểm tra kết nối trực tiếp qua mạng hiện tại kèm xác minh lại các link phản hồi chậm (>= 8s).'}
+                Mở cùng lúc 10–20 giao diện web trên 1 màn hình để xem trực tiếp và chấm OK / Lỗi siêu nhanh.
               </p>
             </div>
           </div>
@@ -796,7 +580,7 @@ export function LinkChecker() {
           <Button
             variant="secondary"
             size="sm"
-            disabled={isProbing || stats.pass + stats.fail === 0}
+            disabled={stats.done === 0}
             onClick={handleResetActiveSlot}
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -804,193 +588,71 @@ export function LinkChecker() {
           </Button>
         </div>
 
-        {/* Chọn phương thức kiểm tra khi có Extension v1.4.0+ */}
-        {extension.status.supportsTabProbe && (
-          <div className={cn(uiSurface.subtleBox, 'mt-4 flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between')}>
-            <div className="text-xs">
-              <span className="font-semibold text-slate-800 dark:text-slate-100">
-                Phương thức kiểm tra (Extension v{extension.status.version})
-              </span>
-              <p className="text-slate-500 dark:text-slate-400">
-                <strong>Mở tab thật</strong> cho kết quả giống 100% khi tự mở tab riêng (tối đa 4 tab nền song song, tự đóng ngay sau khi chấm).
-              </p>
-            </div>
-            <div className="grid shrink-0 grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                disabled={isProbing}
-                onClick={() => setExtensionProbeMode('tab')}
-                className={cn(
-                  'min-h-[38px] rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-50',
-                  uiOptionChip(extensionProbeMode === 'tab'),
-                )}
-              >
-                Mở tab thật (Chuẩn nhất)
-              </button>
-              <button
-                type="button"
-                disabled={isProbing}
-                onClick={() => setExtensionProbeMode('fetch')}
-                className={cn(
-                  'min-h-[38px] rounded-lg border px-3 text-xs font-semibold transition disabled:opacity-50',
-                  uiOptionChip(extensionProbeMode === 'fetch'),
-                )}
-              >
-                Fetch nhanh
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Cấu hình luồng song song & Timeout */}
-        <div className={cn(uiSurface.subtleBox, 'mt-4 grid grid-cols-1 gap-3 p-3.5 sm:grid-cols-2')}>
-          <div>
-            <span className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
-              Số luồng quét song song
-            </span>
-            <div className="mt-2 grid grid-cols-4 gap-1.5">
-              {CONCURRENCY_OPTIONS.map((num) => (
-                <button
-                  key={num}
-                  type="button"
-                  disabled={isProbing}
-                  onClick={() => setConcurrency(num)}
-                  className={cn(
-                    'min-h-[40px] rounded-lg border font-mono text-xs font-semibold transition disabled:opacity-50',
-                    uiOptionChip(concurrency === num),
-                  )}
-                >
-                  {num} luồng
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <span className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
-              Timeout mỗi link (mặc định 15s)
-            </span>
-            <div className="mt-2 grid grid-cols-4 gap-1.5">
-              {TIMEOUT_OPTIONS.map((sec) => (
-                <button
-                  key={sec}
-                  type="button"
-                  disabled={isProbing}
-                  onClick={() => setTimeoutSec(sec)}
-                  className={cn(
-                    'min-h-[40px] rounded-lg border font-mono text-xs font-semibold transition disabled:opacity-50',
-                    uiOptionChip(timeoutSec === sec),
-                  )}
-                >
-                  {sec}s
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Nút bắt đầu / dừng quét */}
-        <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
-          {isProbing ? (
-            <Button
-              variant="danger"
-              size="lg"
-              onClick={handleStopProbe}
-              className="flex-1"
-            >
-              <Square className="h-4 w-4 fill-current" />
+        {/* Thanh tiến độ duyệt của thiết bị hiện tại */}
+        {stats.total > 0 && (
+          <div className="mt-4">
+            <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-300">
               <span>
-                Dừng quét ({probeProgress?.completed ?? 0}/{probeProgress?.total ?? 0} · {progressPercent}%)
+                Tiến độ {activeSlotLabel.short}:{' '}
+                <strong className="font-mono">
+                  {stats.done}/{stats.total}
+                </strong>{' '}
+                link đã chấm
               </span>
-            </Button>
-          ) : (
-            <>
-              <Button
-                variant="primary"
-                size="lg"
-                disabled={auditItems.length === 0}
-                onClick={handleStartProbeUnchecked}
-                className="flex-1"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                <span>
-                  {stats.idle > 0 && stats.idle < stats.total
-                    ? `Quét tiếp ${stats.idle} link chưa kiểm tra`
-                    : stats.idle === 0 && stats.total > 0
-                      ? `Quét lại toàn bộ (${stats.total} link)`
-                      : `Bắt đầu Auto-Probe (${stats.total} link)`}
-                </span>
-              </Button>
-
-              {stats.fail > 0 && (
-                <Button
-                  variant="softDanger"
-                  size="lg"
-                  onClick={handleRetryFailed}
-                >
-                  <RotateCcw className="h-4 w-4" />
-                  <span>Quét lại {stats.fail} link lỗi</span>
-                </Button>
-              )}
-
-              <Button
-                variant="softPrimary"
-                size="lg"
-                disabled={filteredItems.length === 0}
-                onClick={() => setShowRapidReview(true)}
-              >
-                <Eye className="h-4.5 w-4.5" />
-                <span>Duyệt lưới Iframe ({filteredItems.length})</span>
-              </Button>
-            </>
-          )}
-        </div>
-
-        {/* Thanh tiến độ khi đang quét */}
-        {isProbing && probeProgress && (
-          <div className="mt-3">
-            <div className="mb-1 flex items-center justify-between text-xs font-medium text-indigo-600 dark:text-indigo-300">
-              <span>
-                {probePhase === 'retry'
-                  ? `Đang xác minh lại ${probeProgress.completed}/${probeProgress.total} link bị Timeout (2 luồng cho thoáng VPN)...`
-                  : `Đang kiểm tra ${probeProgress.completed}/${probeProgress.total} link...`}
+              <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                {stats.progressPercent}%
               </span>
-              <span className="font-mono">{progressPercent}%</span>
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
               <div
-                className="h-full rounded-full bg-indigo-600 transition-all duration-200"
-                style={{ width: `${progressPercent}%` }}
+                className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                style={{ width: `${stats.progressPercent}%` }}
               />
             </div>
           </div>
         )}
 
-        {/* Lưu ý minh bạch về cơ chế quét */}
-        <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />
-          <span>
-            {extension.status.supportsTabProbe && extensionProbeMode === 'tab' ? (
-              <>
-                <strong>Chế độ Mở tab thật (Extension v1.4.0):</strong> Trình duyệt tự mở từng tab nền giống hệt thao tác mở tab riêng của bạn — bắt chính xác <code>ERR_CONNECTION_CLOSED</code>, <code>HTTP 403/404/502/522</code>, trang trắng và trang chặn WAF/nhà mạng, sau đó tự đóng tab tạm ngay lập tức.
-              </>
-            ) : extension.status.supportsDeepProbe ? (
-              <>
-                <strong>Chế độ Deep Probe (Fetch):</strong> Tự động kiểm tra mã HTTP thật (403, 404, 502, 503), trang trắng và tiêu đề trang chặn mà không mở tab. Nếu muốn giống 100% trình duyệt mở thật, hãy chuyển sang chế độ <strong>Mở tab thật</strong>.
-              </>
-            ) : (
-              <>
-                <strong>Tối ưu cho Chrome Android &amp; Safari iPhone:</strong> Auto-Probe tự động dùng thêm đầu dò favicon, xác minh lại các link Timeout ở mức 2 luồng (tránh nghẽn VPN Kuaifan) và lọc link chập chờn. Để chắc chắn <strong>100% như mở tab thật</strong> (đặc biệt với nhóm <em>Cần xác nhận</em> hoặc link <em>HTTP</em>), bấm nút <strong>Duyệt nhanh 1 tay</strong> để xem trước ngay trong khung hoặc chạm mở tab và chấm OK / Lỗi siêu nhanh.
-              </>
-            )}
-          </span>
+        {/* Nút bắt đầu Duyệt lưới Iframe */}
+        <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
+          <Button
+            variant="primary"
+            size="lg"
+            disabled={auditItems.length === 0}
+            onClick={() =>
+              setReviewItems(
+                uncheckedItems.length > 0 ? uncheckedItems : auditItems,
+              )
+            }
+            className="min-h-[52px] flex-1"
+          >
+            <Eye className="h-5 w-5" />
+            <span>
+              {uncheckedItems.length > 0 && stats.done > 0
+                ? `Duyệt tiếp ${uncheckedItems.length} link chưa kiểm tra`
+                : stats.total > 0 && uncheckedItems.length === 0
+                  ? `Xem lại toàn bộ (${stats.total} link)`
+                  : `Bắt đầu Duyệt lưới Iframe (${stats.total} link)`}
+            </span>
+          </Button>
+
+          {stats.done > 0 && uncheckedItems.length > 0 && (
+            <Button
+              variant="secondary"
+              size="lg"
+              onClick={() => setReviewItems(auditItems)}
+              className="min-h-[52px]"
+            >
+              <Grid2x2 className="h-4.5 w-4.5" />
+              <span>Duyệt cả {stats.total} link</span>
+            </Button>
+          )}
         </div>
 
         {bannerMessage && (
           <div
             role="status"
             className={cn(
-              'mt-3 flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium',
+              'mt-3.5 flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium',
               uiAlert[bannerMessage.tone],
             )}
           >
@@ -1021,26 +683,21 @@ export function LinkChecker() {
 
         <div className={cn(uiSurface.card, 'p-3.5')}>
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>{extension.status.supportsDeepProbe ? 'OK (HTTP 200)' : 'OK / Tín hiệu'}</span>
+            <span>Vào được (OK)</span>
             <CheckCircle2 className="h-4 w-4 text-emerald-500" />
           </div>
-          <div className="mt-1.5 flex items-baseline gap-1.5 font-mono text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-            <span>{stats.ok}</span>
-            {stats.reachable > 0 && (
-              <span className="text-xs font-semibold text-sky-600 dark:text-sky-400">
-                +{stats.reachable} tín hiệu
-              </span>
-            )}
+          <div className="mt-1.5 font-mono text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+            {stats.ok}
           </div>
         </div>
 
         <div className={cn(uiSurface.card, 'p-3.5')}>
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Lỗi / Timeout</span>
+            <span>Lỗi</span>
             <AlertTriangle className="h-4 w-4 text-rose-500" />
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold text-rose-600 dark:text-rose-400">
-            {stats.fail}
+            {stats.error}
           </div>
         </div>
 
@@ -1077,10 +734,9 @@ export function LinkChecker() {
             {(
               [
                 { id: 'all', label: `Tất cả (${stats.total})`, tone: 'primary' },
-                { id: 'fail', label: `Lỗi (${stats.fail})`, tone: 'danger' },
+                { id: 'idle', label: `Chưa duyệt (${stats.idle})`, tone: 'info' },
                 { id: 'ok', label: `OK (${stats.ok})`, tone: 'primary' },
-                { id: 'reachable', label: `Cần xác nhận (${stats.reachable})`, tone: 'info' },
-                { id: 'idle', label: `Chưa quét (${stats.idle})`, tone: 'primary' },
+                { id: 'error', label: `Lỗi (${stats.error})`, tone: 'danger' },
                 { id: 'mismatch', label: `Lệch thiết bị (${stats.mismatch})`, tone: 'warning' },
               ] as const
             ).map((tab) => (
@@ -1098,7 +754,7 @@ export function LinkChecker() {
             ))}
           </div>
 
-          {/* Ô tìm kiếm nhanh + nút Duyệt nhanh nhóm đang lọc */}
+          {/* Ô tìm kiếm nhanh + nút Duyệt lưới nhóm đang lọc */}
           <div className="flex w-full items-center gap-2 sm:w-auto">
             <div className="relative flex-1 sm:w-56">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -1115,7 +771,7 @@ export function LinkChecker() {
               <Button
                 variant="softPrimary"
                 size="sm"
-                onClick={() => setShowRapidReview(true)}
+                onClick={() => setReviewItems(filteredItems)}
                 className="shrink-0"
               >
                 <Eye className="h-3.5 w-3.5" />
@@ -1128,11 +784,11 @@ export function LinkChecker() {
         {/* Danh sách các dòng */}
         <div className="mt-4">
           {auditItems.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
-              Dán danh sách link vào ô phía trên để bắt đầu kiểm tra trên PC, iPhone hoặc Android.
+            <div className={cn(uiSurface.dashedEmpty, 'py-8 text-center text-sm')}>
+              Dán danh sách link vào ô phía trên rồi bấm <strong>Bắt đầu Duyệt lưới Iframe</strong>.
             </div>
           ) : filteredItems.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <div className={cn(uiSurface.dashedEmpty, 'py-8 text-center text-xs')}>
               Không có đường dẫn nào khớp bộ lọc hoặc từ khóa tìm kiếm.
             </div>
           ) : (
@@ -1144,15 +800,11 @@ export function LinkChecker() {
                     index={idx + 1}
                     item={item}
                     activeSlot={activeSlot}
-                    isProbingAll={isProbing}
                     canSmartFocusTab={extension.status.supportsOpenOrFocus}
                     onOpenOrFocusUrl={(url) => {
                       void handleOpenOrFocusUrl(url);
                     }}
-                    onManualMark={handleManualMark}
-                    onReprobeSingle={(url, slot) => {
-                      void handleReprobeSingle(url, slot);
-                    }}
+                    onSetStatus={handleSetStatus}
                   />
                 ))}
               </ul>
@@ -1179,19 +831,20 @@ export function LinkChecker() {
           )}
         </div>
       </section>
-      {/* Modal Duyệt nhiều Iframe (Lưới tùy chỉnh) & Duyệt 1 tay */}
-      {showRapidReview && filteredItems.length > 0 && (
+
+      {/* Modal Duyệt lưới nhiều Iframe & Duyệt 1 ô */}
+      {reviewItems && reviewItems.length > 0 && (
         <RapidReviewModal
-          items={filteredItems}
+          items={reviewItems}
           activeSlot={activeSlot}
           isMobile={device.isMobile}
           canSmartFocusTab={extension.status.supportsOpenOrFocus}
           onOpenOrFocusUrl={(url) => {
             void handleOpenOrFocusUrl(url);
           }}
-          onMarkResult={handleManualMark}
+          onMarkResult={handleSetStatus}
           onExportCsv={() => exportAuditCsv(auditItems)}
-          onClose={() => setShowRapidReview(false)}
+          onClose={() => setReviewItems(null)}
         />
       )}
     </div>

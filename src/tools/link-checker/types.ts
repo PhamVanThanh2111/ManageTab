@@ -1,34 +1,17 @@
 export type DeviceSlot = 'pc' | 'ios' | 'android';
 
 /**
- * Trạng thái kiểm tra cho một thiết bị cụ thể:
- * - `idle`: chưa kiểm tra
- * - `checking`: đang chạy Auto-Probe
- * - `reachable`: Auto-Probe kết nối tới server thành công (no-cors)
- * - `ok`: người dùng đã xác nhận bằng mắt là vào được
- * - `timeout`: hết thời gian chờ (thường do chặn IP / GFW drop / VPN chậm)
- * - `error`: lỗi kết nối mạng (DNS, SSL, bị chặn) hoặc người dùng đánh dấu lỗi
- * - `mixed_content`: link http:// bị chặn mixed-content khi web đang chạy trên https://
+ * Trạng thái kiểm tra do chính người dùng xem và kết luận cho từng thiết bị:
+ * - `idle`: chưa duyệt
+ * - `ok`: vào được
+ * - `error`: lỗi / không vào được
  */
-export type CheckStatus =
-  | 'idle'
-  | 'checking'
-  | 'reachable'
-  | 'ok'
-  | 'timeout'
-  | 'error'
-  | 'mixed_content';
+export type CheckStatus = 'idle' | 'ok' | 'error';
 
 export interface DeviceCheckResult {
   status: CheckStatus;
-  /** Mã HTTP thật (khi quét bằng Extension Deep Probe) */
-  httpStatus?: number | null;
-  /** Thời gian phản hồi (ms) nếu đo được */
-  latencyMs: number | null;
-  /** Ghi chú chi tiết (lý do lỗi / tiêu đề trang / xác nhận thủ công) */
+  /** Ghi chú chi tiết (ví dụ: lý do lỗi nhanh) */
   detail: string;
-  /** true nếu người dùng bấm xác nhận OK/Lỗi bằng tay */
-  manual?: boolean;
   checkedAt: number | null;
 }
 
@@ -49,14 +32,9 @@ export interface AuditLinkItem {
   android: DeviceCheckResult;
 }
 
-export type ProbeConcurrency = 2 | 4 | 6 | 8;
-export type ProbeTimeoutSec = 8 | 10 | 15 | 30;
-
 export interface LinkCheckerDraft {
   rawInput: string;
-  concurrency: ProbeConcurrency;
-  timeoutSec: ProbeTimeoutSec;
-  /** Lưu kết quả kiểm tra theo URL để chịu tải 600–700 link gọn nhẹ */
+  /** Lưu kết quả kiểm tra theo URL (tối ưu cho 600–700 link) */
   resultsByUrl: Record<string, StoredDeviceResults>;
 }
 
@@ -72,28 +50,46 @@ export const DEVICE_SLOT_LABELS: Record<
 export function createEmptyDeviceResult(): DeviceCheckResult {
   return {
     status: 'idle',
-    latencyMs: null,
     detail: '',
-    manual: false,
     checkedAt: null,
   };
 }
 
-export function isPassStatus(status: CheckStatus): boolean {
-  return status === 'ok' || status === 'reachable';
-}
+/**
+ * Chuẩn hóa dữ liệu cũ từ localStorage / file JSON (bỏ các trạng thái Auto-Probe cũ như checking/reachable).
+ */
+export function normalizeDeviceResult(raw: unknown): DeviceCheckResult {
+  if (!raw || typeof raw !== 'object') return createEmptyDeviceResult();
+  const obj = raw as {
+    status?: unknown;
+    detail?: unknown;
+    checkedAt?: unknown;
+  };
 
-export function isFailStatus(status: CheckStatus): boolean {
-  return status === 'error' || status === 'timeout' || status === 'mixed_content';
+  let status: CheckStatus = 'idle';
+  if (obj.status === 'ok') {
+    status = 'ok';
+  } else if (obj.status === 'error' || obj.status === 'timeout') {
+    status = 'error';
+  }
+
+  return {
+    status,
+    detail: status === 'idle' ? '' : typeof obj.detail === 'string' ? obj.detail : '',
+    checkedAt:
+      status === 'idle'
+        ? null
+        : typeof obj.checkedAt === 'number'
+          ? obj.checkedAt
+          : null,
+  };
 }
 
 /**
- * Trả về true nếu có ít nhất 1 thiết bị vào được và ít nhất 1 thiết bị bị lỗi
- * trong số các thiết bị đã kiểm tra (PC / iPhone / Android).
+ * Trả về true nếu có ít nhất 1 thiết bị OK và ít nhất 1 thiết bị Lỗi
+ * trong số các thiết bị đã duyệt (PC / iPhone / Android).
  */
 export function hasDeviceMismatch(item: AuditLinkItem): boolean {
-  const results = [item.pc.status, item.ios.status, item.android.status];
-  const hasPass = results.some(isPassStatus);
-  const hasFail = results.some(isFailStatus);
-  return hasPass && hasFail;
+  const statuses = [item.pc.status, item.ios.status, item.android.status];
+  return statuses.includes('ok') && statuses.includes('error');
 }

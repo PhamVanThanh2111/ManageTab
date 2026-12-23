@@ -1,7 +1,5 @@
 import {
-  createEmptyDeviceResult,
-  isFailStatus,
-  isPassStatus,
+  normalizeDeviceResult,
   type AuditLinkItem,
   type CheckStatus,
   type DeviceCheckResult,
@@ -11,19 +9,11 @@ import {
 function formatStatusLabel(status: CheckStatus): string {
   switch (status) {
     case 'ok':
-      return 'OK (Đã xác nhận / HTTP 200)';
-    case 'reachable':
-      return 'Có tín hiệu (no-cors - cần kiểm tra mắt)';
-    case 'timeout':
-      return 'Lỗi - Timeout';
+      return 'Vào được (OK)';
     case 'error':
-      return 'Lỗi - Không vào được';
-    case 'mixed_content':
-      return 'Cần mở tay (HTTP)';
-    case 'checking':
-      return 'Đang kiểm tra';
+      return 'Lỗi (Không vào được)';
     default:
-      return 'Chưa kiểm tra';
+      return 'Chưa duyệt';
   }
 }
 
@@ -34,10 +24,10 @@ function getComparisonLabel(item: AuditLinkItem): string {
     { label: 'Android', status: item.android.status },
   ];
 
-  const passed = slots.filter((s) => isPassStatus(s.status)).map((s) => s.label);
-  const failed = slots.filter((s) => isFailStatus(s.status)).map((s) => s.label);
+  const passed = slots.filter((s) => s.status === 'ok').map((s) => s.label);
+  const failed = slots.filter((s) => s.status === 'error').map((s) => s.label);
 
-  if (passed.length === 0 && failed.length === 0) return 'Chưa kiểm tra';
+  if (passed.length === 0 && failed.length === 0) return 'Chưa duyệt';
   if (passed.length > 0 && failed.length === 0) {
     return passed.length === 3
       ? 'Tất cả thiết bị đều vào được'
@@ -90,14 +80,11 @@ export function exportAuditCsv(items: AuditLinkItem[]): void {
     'URL',
     'Tên miền',
     'PC (LAN)',
-    'Chi tiết PC',
-    'Độ trễ PC (ms)',
+    'Ghi chú PC',
     'iPhone (VPN)',
-    'Chi tiết iPhone',
-    'Độ trễ iPhone (ms)',
+    'Ghi chú iPhone',
     'Android (VPN)',
-    'Chi tiết Android',
-    'Độ trễ Android (ms)',
+    'Ghi chú Android',
     'Tổng hợp thiết bị',
   ];
 
@@ -107,13 +94,10 @@ export function exportAuditCsv(items: AuditLinkItem[]): void {
     item.hostname,
     formatStatusLabel(item.pc.status),
     item.pc.detail,
-    item.pc.latencyMs ?? '',
     formatStatusLabel(item.ios.status),
     item.ios.detail,
-    item.ios.latencyMs ?? '',
     formatStatusLabel(item.android.status),
     item.android.detail,
-    item.android.latencyMs ?? '',
     getComparisonLabel(item),
   ]);
 
@@ -122,11 +106,10 @@ export function exportAuditCsv(items: AuditLinkItem[]): void {
     ...rows.map((row) => row.map(escapeCsvCell).join(',')),
   ];
 
-  // Thêm BOM UTF-8 (\uFEFF) để Excel nhận diện tiếng Việt chuẩn
   const csvContent = `\uFEFF${csvLines.join('\r\n')}`;
   triggerFileDownload(
     csvContent,
-    `managetab-audit-${getDateStamp()}.csv`,
+    `managetab-report-${getDateStamp()}.csv`,
     'text/csv;charset=utf-8;',
   );
 }
@@ -144,7 +127,7 @@ export interface ExportedAuditBundle {
 }
 
 /**
- * Xuất file JSON để gửi qua Zalo/Telegram/AirDrop giữa PC, iPhone và Android mà không cần backend.
+ * Xuất file JSON để gửi qua Zalo/Telegram/AirDrop giữa PC, iPhone và Android.
  */
 export function exportAuditJson(items: AuditLinkItem[]): void {
   const bundle: ExportedAuditBundle = {
@@ -166,37 +149,8 @@ export function exportAuditJson(items: AuditLinkItem[]): void {
   );
 }
 
-function sanitizeDeviceResult(raw: unknown): DeviceCheckResult {
-  if (!raw || typeof raw !== 'object') return createEmptyDeviceResult();
-  const obj = raw as Partial<DeviceCheckResult>;
-  const validStatuses: CheckStatus[] = [
-    'idle',
-    'checking',
-    'reachable',
-    'ok',
-    'timeout',
-    'error',
-    'mixed_content',
-  ];
-  const status: CheckStatus =
-    typeof obj.status === 'string' &&
-    validStatuses.includes(obj.status as CheckStatus)
-      ? obj.status === 'checking'
-        ? 'idle'
-        : (obj.status as CheckStatus)
-      : 'idle';
-
-  return {
-    status,
-    latencyMs: typeof obj.latencyMs === 'number' ? obj.latencyMs : null,
-    detail: typeof obj.detail === 'string' ? obj.detail : '',
-    manual: Boolean(obj.manual),
-    checkedAt: typeof obj.checkedAt === 'number' ? obj.checkedAt : null,
-  };
-}
-
 /**
- * Đọc và ghép thông minh file JSON từ thiết bị khác (hỗ trợ cả bản v1 cũ có trường `mobile`).
+ * Đọc và ghép thông minh file JSON từ thiết bị khác (hỗ trợ tương thích ngược file cũ).
  */
 export function parseAndMergeAuditJson(
   jsonText: string,
@@ -256,15 +210,22 @@ export function parseAndMergeAuditJson(
       urls.push(url);
 
       const prev = mergedResults[url];
-      const incPc = sanitizeDeviceResult(entry.pc);
-      // Tương thích ngược file JSON cũ có key `mobile` => ánh xạ sang `ios`
-      const incIos = sanitizeDeviceResult(entry.ios ?? entry.mobile);
-      const incAndroid = sanitizeDeviceResult(entry.android);
+      const incPc = normalizeDeviceResult(entry.pc);
+      const incIos = normalizeDeviceResult(entry.ios ?? entry.mobile);
+      const incAndroid = normalizeDeviceResult(entry.android);
 
       mergedResults[url] = {
-        pc: pickBetter(prev?.pc, incPc),
-        ios: pickBetter(prev?.ios ?? prev?.mobile, incIos),
-        android: pickBetter(prev?.android, incAndroid),
+        pc: pickBetter(prev?.pc ? normalizeDeviceResult(prev.pc) : undefined, incPc),
+        ios: pickBetter(
+          prev?.ios || prev?.mobile
+            ? normalizeDeviceResult(prev.ios ?? prev.mobile)
+            : undefined,
+          incIos,
+        ),
+        android: pickBetter(
+          prev?.android ? normalizeDeviceResult(prev.android) : undefined,
+          incAndroid,
+        ),
       };
     }
 

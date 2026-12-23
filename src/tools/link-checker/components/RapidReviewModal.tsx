@@ -29,6 +29,7 @@ import { readStorage, writeStorage } from '../../../utils/storage';
 import {
   DEVICE_SLOT_LABELS,
   type AuditLinkItem,
+  type CheckStatus,
   type DeviceSlot,
 } from '../types';
 
@@ -50,7 +51,7 @@ interface RapidReviewModalProps {
   onMarkResult: (
     url: string,
     slot: DeviceSlot,
-    status: 'ok' | 'error',
+    status: CheckStatus,
     customDetail?: string,
   ) => void;
   onExportCsv: () => void;
@@ -122,7 +123,7 @@ interface GridIframeTileProps {
   isHttpsPage: boolean;
   canSmartFocusTab: boolean;
   onOpenOrFocusUrl: (url: string) => void;
-  onMark: (status: 'ok' | 'error') => void;
+  onMark: (status: CheckStatus) => void;
   onInspectSingle: () => void;
 }
 
@@ -174,8 +175,7 @@ function GridIframeTile({
 
   const status = item ? item[activeSlot].status : 'idle';
   const isMarkedOk = status === 'ok';
-  const isMarkedError =
-    status === 'error' || status === 'timeout' || status === 'mixed_content';
+  const isMarkedError = status === 'error';
   const hostname = item?.hostname ?? url;
 
   return (
@@ -291,21 +291,17 @@ function GridIframeTile({
         )}
         {isMarkedError && (
           <span className="pointer-events-none absolute top-1.5 right-1.5 rounded-full bg-rose-600/95 px-2 py-0.5 text-[10px] font-bold text-white shadow-xs">
-            {status === 'timeout'
-              ? 'Timeout'
-              : status === 'mixed_content'
-                ? 'HTTP'
-                : 'LỖI'}
+            LỖI
           </span>
         )}
       </div>
 
-      {/* 2 nút chấm nhanh Lỗi / OK dưới chân mỗi ô */}
+      {/* 2 nút chấm nhanh Lỗi / OK dưới chân mỗi ô (bấm lại nút đang chọn để bỏ chấm) */}
       <div className="grid grid-cols-2 gap-1.5 p-1.5">
         <Button
           variant={isMarkedError ? 'danger' : 'softDanger'}
           size="xs"
-          onClick={() => onMark('error')}
+          onClick={() => onMark(isMarkedError ? 'idle' : 'error')}
           className="min-h-[36px] rounded-lg px-1.5 text-[11px]"
         >
           <X className="h-3.5 w-3.5 stroke-[2.5]" />
@@ -315,7 +311,7 @@ function GridIframeTile({
         <Button
           variant={isMarkedOk ? 'success' : 'softSuccess'}
           size="xs"
-          onClick={() => onMark('ok')}
+          onClick={() => onMark(isMarkedOk ? 'idle' : 'ok')}
           className="min-h-[36px] rounded-lg px-1.5 text-[11px]"
         >
           <Check className="h-3.5 w-3.5 stroke-[2.5]" />
@@ -378,7 +374,7 @@ export function RapidReviewModal({
     for (const url of queueUrls) {
       const st = itemByUrl.get(url)?.[activeSlot].status;
       if (st === 'ok') ok += 1;
-      else if (st === 'error' || st === 'timeout') error += 1;
+      else if (st === 'error') error += 1;
     }
     return { ok, error, done: ok + error };
   }, [activeSlot, itemByUrl, queueUrls]);
@@ -718,14 +714,25 @@ export function RapidReviewModal({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {unmarkedInCurrentPage.length > 0 && (
-                    <Button
-                      variant="softSuccess"
-                      size="xs"
-                      onClick={() => handleMarkRemainingPage('ok')}
-                    >
-                      <CheckCheck className="h-3.5 w-3.5" />
-                      <span>Còn lại = OK ({unmarkedInCurrentPage.length})</span>
-                    </Button>
+                    <>
+                      <Button
+                        variant="softDanger"
+                        size="xs"
+                        onClick={() => handleMarkRemainingPage('error')}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>Còn lại = Lỗi ({unmarkedInCurrentPage.length})</span>
+                      </Button>
+
+                      <Button
+                        variant="softSuccess"
+                        size="xs"
+                        onClick={() => handleMarkRemainingPage('ok')}
+                      >
+                        <CheckCheck className="h-3.5 w-3.5" />
+                        <span>Còn lại = OK ({unmarkedInCurrentPage.length})</span>
+                      </Button>
+                    </>
                   )}
 
                   <Button variant="secondary" size="xs" onClick={onExportCsv}>
