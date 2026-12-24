@@ -119,8 +119,8 @@ export function LinkChecker() {
   const [searchQuery, setSearchQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(PAGE_STEP);
 
-  // Danh sách truyền vào modal Duyệt lưới Iframe (có thể là link chưa duyệt, toàn bộ, hoặc nhóm đang lọc)
-  const [reviewItems, setReviewItems] = useState<AuditLinkItem[] | null>(null);
+  // Chỉ lưu danh sách URL cố định cho phiên duyệt; dữ liệu trạng thái OK/Lỗi luôn lấy trực tiếp từ `auditItems` để cập nhật tức thì
+  const [reviewUrls, setReviewUrls] = useState<string[] | null>(null);
   const [copiedFailed, setCopiedFailed] = useState(false);
   const [bannerMessage, setBannerMessage] = useState<{
     tone: 'success' | 'info' | 'error';
@@ -366,6 +366,14 @@ export function LinkChecker() {
     },
     [parsed.validItems, resultsByUrl],
   );
+
+  const activeReviewItems = useMemo(() => {
+    if (!reviewUrls || reviewUrls.length === 0) return null;
+    const byUrl = new Map(auditItems.map((item) => [item.url, item]));
+    return reviewUrls
+      .map((url) => byUrl.get(url))
+      .filter((item): item is AuditLinkItem => Boolean(item));
+  }, [auditItems, reviewUrls]);
 
   const visibleItems = filteredItems.slice(0, visibleCount);
   const activeSlotLabel = DEVICE_SLOT_LABELS[activeSlot];
@@ -619,8 +627,10 @@ export function LinkChecker() {
             size="lg"
             disabled={auditItems.length === 0}
             onClick={() =>
-              setReviewItems(
-                uncheckedItems.length > 0 ? uncheckedItems : auditItems,
+              setReviewUrls(
+                (uncheckedItems.length > 0 ? uncheckedItems : auditItems).map(
+                  (item) => item.url,
+                ),
               )
             }
             className="min-h-[52px] flex-1"
@@ -639,7 +649,7 @@ export function LinkChecker() {
             <Button
               variant="secondary"
               size="lg"
-              onClick={() => setReviewItems(auditItems)}
+              onClick={() => setReviewUrls(auditItems.map((item) => item.url))}
               className="min-h-[52px]"
             >
               <Grid2x2 className="h-4.5 w-4.5" />
@@ -771,7 +781,9 @@ export function LinkChecker() {
               <Button
                 variant="softPrimary"
                 size="sm"
-                onClick={() => setReviewItems(filteredItems)}
+                onClick={() =>
+                  setReviewUrls(filteredItems.map((item) => item.url))
+                }
                 className="shrink-0"
               >
                 <Eye className="h-3.5 w-3.5" />
@@ -833,9 +845,9 @@ export function LinkChecker() {
       </section>
 
       {/* Modal Duyệt lưới nhiều Iframe & Duyệt 1 ô */}
-      {reviewItems && reviewItems.length > 0 && (
+      {activeReviewItems && activeReviewItems.length > 0 && (
         <RapidReviewModal
-          items={reviewItems}
+          items={activeReviewItems}
           activeSlot={activeSlot}
           isMobile={device.isMobile}
           canSmartFocusTab={extension.status.supportsOpenOrFocus}
@@ -844,7 +856,7 @@ export function LinkChecker() {
           }}
           onMarkResult={handleSetStatus}
           onExportCsv={() => exportAuditCsv(auditItems)}
-          onClose={() => setReviewItems(null)}
+          onClose={() => setReviewUrls(null)}
         />
       )}
     </div>
